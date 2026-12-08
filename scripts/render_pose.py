@@ -1,0 +1,1038 @@
+#!/usr/bin/env python3
+"""
+render_pose.py - publication-style 3D ligand/protein binding-site figures with PyMOL.
+
+Two ways to give the structure:
+  1) one complex file (crystal structure, MD frame):
+       render_pose.py --complex 4hjo.pdb [--ligand-sel "resn ERL"] -o fig.png
+  2) protein + ligand pose (docking, FEP, generated poses):
+       render_pose.py --protein rec.pdb --ligand poses.sdf [--pose 1] -o fig.png
+
+Extras:
+  --ref ref.sdf        overlay a reference ligand (e.g. crystal pose vs docked pose)
+  --surface            transparent pocket surface
+  --labels all|contacts|none
+  --view "<18 floats>" reuse a saved PyMOL view (get it with get_view in PyMOL,
+                       or from the *_view.txt file this script writes)
+  --turn y:30,x:-15    rotate the camera after auto-orienting
+  --html               also write an interactive 3Dmol.js page for sharing
+  --highlight-diff     with --ref = parent compound: highlight the atoms that changed
+                       (RDKit MCS), grey out the parent, list gained/lost interactions
+  --offtarget off.pdb  selectivity view: superpose an off-target, show/label the pocket
+                       residues that differ and flag off-target atoms that clash
+  --caption "text"     caption line(s) in the top-left corner (repeatable)
+
+Outputs (same stem as -o):
+  fig.png              ray-traced image
+  fig.pse              PyMOL session to fine-tune by hand
+  fig_view.txt         the camera view, to reproduce the angle in other figures
+  fig_contacts.csv     the interactions drawn (H-bond / pi-stack, residue, distance)
+  fig.html             (with --html) interactive viewer
+  fig_diff.csv         (with --highlight-diff) gained / lost / kept interactions vs parent
+  fig_selectivity.csv  (with --offtarget) pocket residue comparison target vs off-target
+"""
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+
+import numpy as np
+from pymol import cmd
+
+# ---------------------------------------------------------------- palette
+# Okabe-Ito based, readable on white and for colour-blind readers
+PALETTE = {
+    "lig_c": "0x2A9D8F",      # ligand carbons (teal)
+    "ref_c": "0xE76F51",      # reference ligand carbons (coral)
+    "res_c": "0x8C8C8C",      # pocket residue carbons
+    "cartoon": "0xC9CED6",
+    "hbond": "0xE69F00",      # orange dashes
+    "pi": "0x009E73",         # green dashes
+    "surface": "0xE8E8E8",
+    "label": "0x222222",
+    "hl": "0xC2185B",         # changed atoms (magenta)
+    "parent_c": "0xA6A6A6",   # parent carbons in diff mode
+    "lost": "0x9E9E9E",       # lost interactions (grey dashes)
+    "off_cartoon": "0xD9C9EA",
+    "off_c": "0x7E57C2",      # off-target carbons (purple)
+    "clash": "0xD32F2F",
+}
+
+# (cartoon, pocket carbons) per chain: blue-grey, sand, lilac, sage
+CHAIN_COLORS = [("0xB8C7DC", "0x7F93B0"), ("0xE3D3B5", "0xB39A6B"),
+                ("0xD5C6E0", "0x9C86B3"), ("0xC4D9C4", "0x7FA37F")]
+
+AROMATIC_RINGS = {
+    "PHE": [["CG", "CD1", "CD2", "CE1", "CE2", "CZ"]],
+    "TYR": [["CG", "CD1", "CD2", "CE1", "CE2", "CZ"]],
+    "TRP": [["CD2", "CE2", "CE3", "CZ2", "CZ3", "CH2"], ["CG", "CD1", "NE1", "CE2", "CD2"]],
+}
+for his in ("HIS", "HSD", "HSE", "HSP", "HID", "HIE", "HIP"):
+    AROMATIC_RINGS[his] = [["CG", "ND1", "CD2", "CE1", "NE2"]]
+
+THREE2ONE = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q", "GLU": "E",
+    "GLY": "G", "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F",
+    "PRO": "P", "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "HSD": "H", "HSE": "H", "HSP": "H", "HID": "H", "HIE": "H", "HIP": "H",
+    "CYX": "C", "ASH": "D", "GLH": "E", "LYN": "K", "MSE": "M",
+}
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = p.add_argument_group("input")
+    src.add_argument("--complex", help="single file with protein + ligand (pdb/cif)")
+    src.add_argument("--ligand-sel", help='PyMOL selection for the ligand in --complex, e.g. "resn ERL and chain A". '
+                                          "Default: largest non-polymer, non-solvent, non-ion residue")
+    src.add_argument("--protein", help="protein file (pdb/cif/pdbqt)")
+    src.add_argument("--ligand", help="ligand file (sdf/mol2/pdb/pdbqt); multi-pose sdf allowed")
+    src.add_argument("--pose", type=int, default=1, help="1-based pose/state in a multi-pose ligand file")
+    src.add_argument("--ref", help="reference ligand to overlay (same frame as protein)")
+    src.add_argument("--ref-pose", type=int, default=1)
+    src.add_argument("--highlight-diff", action="store_true",
+                     help="treat --ref as the parent: highlight changed atoms, report gained/lost contacts")
+    src.add_argument("--offtarget", help="off-target protein (pdb/cif) for a selectivity view; superposed on the pocket")
+    src.add_argument("--target-name", default="target")
+    src.add_argument("--offtarget-name", default="off-target")
+
+    look = p.add_argument_group("look")
+    look.add_argument("-o", "--out", default="binding.png", help="output png")
+    look.add_argument("--width", type=int, default=2000)
+    look.add_argument("--height", type=int, default=1500)
+    look.add_argument("--dpi", type=int, default=300)
+    look.add_argument("--pocket-cutoff", type=float, default=4.5, help="residues within this many Å of the ligand")
+    look.add_argument("--hbond-cutoff", type=float, default=3.5)
+    look.add_argument("--labels", choices=["contacts", "all", "none"], default="contacts")
+    look.add_argument("--label-size", type=int, default=13, help="label size (viewport px; scales with output)")
+    look.add_argument("--surface", action="store_true", help="transparent pocket surface")
+    look.add_argument("--no-cartoon", action="store_true")
+    look.add_argument("--no-clip", action="store_true", help="do not clip protein in front of the ligand")
+    look.add_argument("--transparent", action="store_true", help="transparent background")
+    look.add_argument("--lig-color", default=PALETTE["lig_c"])
+    look.add_argument("--ref-color", default=PALETTE["ref_c"])
+    look.add_argument("--color-by-chain", action="store_true",
+                      help="soft colour per protein chain (ternary complexes: E3 vs target)")
+    look.add_argument("--show-waters", action="store_true", help="show waters bridging ligand and protein")
+    look.add_argument("--view", help="PyMOL view: 18 comma/space separated floats, or a *_view.txt file")
+    look.add_argument("--turn", help='extra camera rotation after orient, e.g. "y:30,x:-15"')
+    look.add_argument("--zoom-buffer", type=float, default=5.0, help="Å of space around the ligand; raise to show more pocket")
+    look.add_argument("--html", action="store_true", help="also write an interactive 3Dmol.js html")
+    look.add_argument("--outline", action="store_true", help="black outlines (cartoon style, ~3x slower ray tracing)")
+    look.add_argument("--no-ray", action="store_true", help="skip ray tracing (fast draft)")
+    look.add_argument("--caption", action="append", default=[], help="caption line, top-left (repeatable)")
+    look.add_argument("--no-legend", action="store_true", help="no automatic legend in diff/selectivity mode")
+    look.add_argument("--hl-color", default=PALETTE["hl"])
+    return p.parse_args(argv)
+
+
+def has(name):
+    return name in cmd.get_names("all") and cmd.count_atoms(name) > 0
+
+
+# ---------------------------------------------------------------- loading
+def load_inputs(a):
+    cmd.reinitialize()
+    if a.complex:
+        cmd.load(a.complex, "cplx")
+        cmd.remove("cplx and alt B+C+D")  # keep alt A only
+        cmd.alter("cplx", "alt=''")
+        if a.ligand_sel:
+            lig_sel = f"cplx and ({a.ligand_sel})"
+        else:
+            lig_sel = auto_ligand("cplx")
+        if cmd.count_atoms(lig_sel) == 0:
+            sys.exit(f"ligand selection matched no atoms: {lig_sel}")
+        cmd.create("lig", lig_sel)
+        cmd.create("prot", f"cplx and polymer.protein")
+        cmd.create("solv", f"cplx and (solvent or inorganic)")
+        cmd.delete("cplx")
+    elif a.protein and a.ligand:
+        cmd.load(a.protein, "prot")
+        cmd.remove("prot and alt B+C+D")
+        cmd.alter("prot", "alt=''")
+        cmd.create("solv", "prot and (solvent or inorganic)")
+        cmd.remove("prot and not polymer.protein")
+        cmd.load(a.ligand, "lig_all")
+        n = cmd.count_states("lig_all")
+        if a.pose > n:
+            sys.exit(f"--pose {a.pose} but {a.ligand} has only {n} pose(s)")
+        cmd.create("lig", "lig_all", a.pose, 1)
+        cmd.delete("lig_all")
+    else:
+        sys.exit("give either --complex, or --protein and --ligand")
+
+    if a.ref:
+        cmd.load(a.ref, "ref_all")
+        cmd.create("ref", "ref_all", a.ref_pose, 1)
+        cmd.delete("ref_all")
+
+
+def auto_ligand(obj):
+    """largest organic residue that is not polymer/solvent/ion"""
+    cand = f"{obj} and organic and not solvent and not inorganic"
+    seen = []
+    cmd.iterate(cand, "seen.append((chain, resn, resi))", space={"seen": seen})
+    groups = {}
+    for k in seen:
+        groups[k] = groups.get(k, 0) + 1
+    if not groups:
+        sys.exit("no ligand found automatically; pass --ligand-sel")
+    (chain, resn, resi), n = max(groups.items(), key=lambda kv: kv[1])
+    print(f"[auto ligand] {resn} {chain}{resi} ({n} atoms); other candidates: "
+          f"{sorted(set(k[1] for k in groups))}")
+    return f"{obj} and chain '{chain}' and resn {resn} and resi {resi}"
+
+
+# ---------------------------------------------------------------- interactions
+def ring_centroid_normal(xyz):
+    xyz = np.asarray(xyz, float)
+    c = xyz.mean(0)
+    u, s, vt = np.linalg.svd(xyz - c)
+    normal = vt[2]
+    planarity = s[2] / math.sqrt(len(xyz))
+    return c, normal, planarity
+
+
+def ligand_rings(obj):
+    """planar 5/6-rings of the ligand, found from PyMOL bond graph"""
+    model = cmd.get_model(obj)
+    nb = {i: set() for i in range(len(model.atom))}
+    for b in model.bond:
+        i, j = b.index
+        nb[i].add(j)
+        nb[j].add(i)
+    rings = set()
+
+    def dfs(start, cur, path):
+        if len(path) > 6:
+            return
+        for n in nb[cur]:
+            if n == start and len(path) in (5, 6):
+                rings.add(tuple(sorted(path)))
+            elif n not in path and n > start:
+                dfs(start, n, path + [n])
+
+    for i in nb:
+        if model.atom[i].symbol != "H":
+            dfs(i, i, [i])
+    out = []
+    for r in rings:
+        if any(model.atom[i].symbol == "H" for i in r):
+            continue
+        xyz = [model.atom[i].coord for i in r]
+        c, nrm, plan = ring_centroid_normal(xyz)
+        if plan < 0.1:  # planar -> treat as aromatic/conjugated
+            out.append((c, nrm, [model.atom[i].index for i in r]))
+    return out
+
+
+def protein_rings(sel):
+    out = []
+    seen = set()
+    cmd.iterate(sel, "seen.add((chain, resi, resn))", space={"seen": seen})
+    for chain, resi, resn in seen:
+        for names in AROMATIC_RINGS.get(resn, []):
+            s = f"{sel} and chain '{chain}' and resi {resi} and name " + "+".join(names)
+            xyz = cmd.get_coords(s)
+            if xyz is None or len(xyz) != len(names):
+                continue
+            c, nrm, _ = ring_centroid_normal(xyz)
+            out.append(((chain, resi, resn), c, nrm))
+    return out
+
+
+def find_contacts(a, lig="lig", pocket="pocket"):
+    contacts = []
+    # H-bonds: PyMOL donor/acceptor typing + angle check (mode=1)
+    pairs = cmd.find_pairs(f"{lig} and (donor or acceptor)", f"{pocket} and (donor or acceptor)",
+                           mode=1, cutoff=a.hbond_cutoff)
+    for (o1, i1), (o2, i2) in pairs:
+        info = {}
+        cmd.iterate(f"{o2} and index {i2}", "info.update(chain=chain, resi=resi, resn=resn, name=name)",
+                    space={"info": info})
+        cmd.iterate(f"{o1} and index {i1}", "info.update(lname=name)", space={"info": info})
+        d = cmd.get_distance(f"{o1} and index {i1}", f"{o2} and index {i2}")
+        contacts.append(dict(type="H-bond", chain=info["chain"], resi=info["resi"], resn=info["resn"],
+                             res_atom=info["name"], lig_atom=info["lname"], dist=round(d, 2),
+                             a1=f"{o1} and index {i1}", a2=f"{o2} and index {i2}", lig_index=i1))
+    # waters that H-bond to both ligand and protein
+    if lig == "lig" and a.show_waters and cmd.count_atoms("solv and resn HOH"):
+        wl = cmd.find_pairs("solv and resn HOH and name O", "lig and (donor or acceptor)", mode=0, cutoff=3.3)
+        wp = cmd.find_pairs("solv and resn HOH and name O", "prot and (donor or acceptor)", mode=0, cutoff=3.3)
+        bridging = {w[0][1] for w in wl} & {w[0][1] for w in wp}
+        if bridging:
+            cmd.create("bridging_waters", "solv and index " + "+".join(map(str, bridging)))
+    # pi stacking
+    lr = ligand_rings(lig)
+    for (chain, resi, resn), pc, pn in protein_rings(pocket):
+        for lc, ln, ridx in lr:
+            d = float(np.linalg.norm(lc - pc))
+            ang = math.degrees(math.acos(min(1.0, abs(float(np.dot(ln, pn))))))
+            if (d <= 5.5 and ang <= 30) or (d <= 6.0 and ang >= 60):
+                contacts.append(dict(type="pi-stack (parallel)" if ang <= 30 else "pi-stack (T-shaped)",
+                                     chain=chain, resi=resi, resn=resn, res_atom="ring", lig_atom="ring",
+                                     dist=round(d, 2), c1=lc.tolist(), c2=pc.tolist(), ring_index=ridx))
+    # keep only the closest ring contact per residue so the figure stays readable
+    best = {}
+    for c in contacts:
+        if c["type"].startswith("pi"):
+            k = (c["chain"], c["resi"])
+            if k not in best or c["dist"] < best[k]["dist"]:
+                best[k] = c
+    return [c for c in contacts if not c["type"].startswith("pi")] + list(best.values())
+
+
+
+# ---------------------------------------------------------------- new vs parent
+def _rdkit_from_pymol(obj):
+    """RDKit mol whose atom i is PyMOL atom index i+1 of obj (molblock export keeps the order)"""
+    from rdkit import Chem
+    mb = cmd.get_str("mol", obj)
+    m = Chem.MolFromMolBlock(mb, removeHs=False, sanitize=True)
+    if m is None:
+        m = Chem.MolFromMolBlock(mb, removeHs=False, sanitize=False)
+        m.UpdatePropertyCache(strict=False)
+        Chem.GetSymmSSSR(m)
+    return m
+
+
+def compute_diff():
+    """MCS between lig (new) and ref (parent). Returns dict with PyMOL indices of changed/removed atoms."""
+    from rdkit import Chem
+    from rdkit.Chem import rdFMCS
+    new, par = _rdkit_from_pymol("lig"), _rdkit_from_pymol("ref")
+
+    def heavy(m):
+        rw = Chem.RWMol(m)
+        for at in rw.GetAtoms():
+            at.SetIntProp("orig", at.GetIdx())
+        for at in sorted((x.GetIdx() for x in rw.GetAtoms() if x.GetAtomicNum() == 1), reverse=True):
+            rw.RemoveAtom(at)
+        h = rw.GetMol()
+        h.UpdatePropertyCache(strict=False)
+        Chem.GetSymmSSSR(h)
+        return h
+
+    hn, hp = heavy(new), heavy(par)
+    res = rdFMCS.FindMCS([hn, hp], atomCompare=rdFMCS.AtomCompare.CompareElements,
+                         bondCompare=rdFMCS.BondCompare.CompareAny, ringMatchesRingOnly=True,
+                         completeRingsOnly=True, timeout=20)
+    q = Chem.MolFromSmarts(res.smartsString)
+    mn, mp = hn.GetSubstructMatch(q), hp.GetSubstructMatch(q)
+    orig_n = [a.GetIntProp("orig") for a in hn.GetAtoms()]
+    orig_p = [a.GetIntProp("orig") for a in hp.GetAtoms()]
+    matched_n = {orig_n[i] for i in mn}
+    matched_p = {orig_p[i] for i in mp}
+    changed = [i for i in orig_n if i not in matched_n]
+    removed = [i for i in orig_p if i not in matched_p]
+    # core movement between the two poses (same atoms in the common part)
+    cn, cp = new.GetConformer(), par.GetConformer()
+    d2 = [(np.array(cn.GetAtomPosition(orig_n[i])) - np.array(cp.GetAtomPosition(orig_p[j]))) ** 2
+          for i, j in zip(mn, mp)]
+    core_rmsd = float(np.sqrt(np.sum(d2) / len(d2))) if d2 else float("nan")
+    def elems(m, idx):
+        out = {}
+        for i in idx:
+            e = m.GetAtomWithIdx(i).GetSymbol()
+            out[e] = out.get(e, 0) + 1
+        return "".join(f"{e}{n if n > 1 else ''}" for e, n in sorted(out.items())) or "-"
+    return dict(changed=[i + 1 for i in changed], removed=[i + 1 for i in removed],
+                n_common=len(mn), core_rmsd=core_rmsd,
+                added_str=elems(new, changed), removed_str=elems(par, removed))
+
+
+def contact_key(c):
+    kind = "H-bond" if c["type"] == "H-bond" else "pi"
+    return (kind, c["chain"], c["resi"], c["res_atom"] if kind == "H-bond" else "ring")
+
+
+def compare_contacts(new_c, par_c):
+    kn = {contact_key(c): c for c in new_c}
+    kp = {contact_key(c): c for c in par_c}
+    rows = []
+    for k, c in kn.items():
+        rows.append(("kept" if k in kp else "gained", c))
+    for k, c in kp.items():
+        if k not in kn:
+            rows.append(("lost", c))
+    return rows
+
+
+def style_diff(a, diff, cmp_rows):
+    hl = a.hl_color
+    if diff["changed"]:
+        sel = "lig and index " + "+".join(map(str, diff["changed"]))
+        cmd.select("changed", f"({sel}) or (lig and hydro and neighbor ({sel}))")
+        cmd.color(hl, "changed and elem C")
+        cmd.create("glow", "changed and not hydro")
+        cmd.show("spheres", "glow")
+        cmd.set("sphere_scale", 0.62, "glow")
+        cmd.set("sphere_transparency", 0.62, "glow")
+        cmd.color(hl, "glow")
+    # parent: thin grey; atoms that the new compound no longer has stay visible in parent colour
+    cmd.hide("everything", "ref")
+    cmd.show("sticks", "ref and not hydro")
+    cmd.set("stick_radius", 0.13, "ref")
+    cmd.set("stick_transparency", 0.3, "ref")
+    util_cbc("ref", PALETTE["parent_c"])
+    if diff["removed"]:
+        rsel = "ref and index " + "+".join(map(str, diff["removed"]))
+        cmd.color(a.ref_color, f"({rsel}) and elem C")
+        cmd.create("ref_removed", f"({rsel}) or (ref and not hydro and neighbor ({rsel}))")
+        cmd.hide("everything", "ref_removed")
+        cmd.show("sticks", "ref_removed")
+        cmd.set("stick_radius", 0.15, "ref_removed")
+    # interactions only the parent made -> grey dashes
+    for k, (status, c) in enumerate(cmp_rows):
+        if status != "lost":
+            continue
+        name = f"lost_{k}"
+        if c["type"] == "H-bond":
+            cmd.distance(name, c["a1"], c["a2"])
+        else:
+            cmd.pseudoatom(f"lp_a{k}", pos=c["c1"])
+            cmd.pseudoatom(f"lp_b{k}", pos=c["c2"])
+            cmd.hide("everything", f"lp_a{k} or lp_b{k}")
+            cmd.distance(name, f"lp_a{k}", f"lp_b{k}")
+        cmd.color(PALETTE["lost"], name)
+        cmd.set("dash_transparency", 0.3, name)
+        cmd.hide("labels", name)
+
+
+# ---------------------------------------------------------------- selectivity
+def setup_offtarget(a):
+    """superpose the off-target on the pocket and map pocket residues target -> off-target"""
+    cmd.load(a.offtarget, "off_raw")
+    cmd.remove("off_raw and alt B+C+D")
+    cmd.alter("off_raw", "alt=''")
+    cmd.create("off", "off_raw and polymer.protein")
+    cmd.delete("off_raw")
+    # 1) global superposition: sequence-based align, fall back to structure-based super
+    r = cmd.align("off", "prot")
+    if r[1] < 30 or r[0] > 3.0:
+        r2 = cmd.super("off", "prot")
+        if r2[1] >= r[1] * 0.5 and r2[0] < r[0]:
+            r = r2
+
+    def ca_map(cutoff, site="pocket"):
+        """target CA (chain, resi) -> nearest off-target CA within cutoff, after superposition"""
+        t_ca = cmd.get_model(f"{site} and name CA").atom
+        o_m = cmd.get_model("off and name CA").atom
+        if not o_m:
+            return {}
+        oxyz = np.array([x.coord for x in o_m])
+        out = {}
+        for at in t_ca:
+            d = np.linalg.norm(oxyz - np.array(at.coord), axis=1)
+            k = int(np.argmin(d))
+            if d[k] <= cutoff:
+                out[(at.chain, at.resi)] = dict(chain=o_m[k].chain, resi=o_m[k].resi, resn=o_m[k].resn,
+                                                 index=o_m[k].index, t_index=at.index, d=float(d[k]))
+        return out
+
+    # 2) refine on the binding site: pair-fit CA atoms that sit on top of each other near the ligand
+    cmd.select("_site", "prot and byres (prot within 10 of lig)")
+    rms, n_aln = r[0], r[1]
+    for cutoff in (3.0, 2.0):
+        m = ca_map(cutoff, "_site")
+        if len(m) >= 6:
+            args = []
+            for v in m.values():
+                args += [f"off and index {v['index']}", f"prot and index {v['t_index']}"]
+            rms = cmd.pair_fit(*args)
+            n_aln = len(m)
+    info = ca_map(2.0)
+    rows = []
+    seen = []
+    cmd.iterate("pocket and name CA", "seen.append((chain, resi, resn))", space={"seen": seen})
+    for chain, resi, resn in seen:
+        ro = info.get((chain, resi))
+        one_t = THREE2ONE.get(resn, "X")
+        one_o = THREE2ONE.get(ro["resn"], "X") if ro else "-"
+        d = cmd.get_distance  # noqa
+        dist = min_dist(f"pocket and chain '{chain}' and resi {resi} and not hydro", "lig and not hydro")
+        rows.append(dict(chain=chain, resi=resi, resn=resn, one_t=one_t,
+                         off_chain=ro["chain"] if ro else "", off_resi=ro["resi"] if ro else "",
+                         off_resn=ro["resn"] if ro else "gap", one_o=one_o,
+                         same=(one_t == one_o), min_dist_lig=round(dist, 2), clash=""))
+    # off-target heavy atoms that would bump into the ligand
+    clash_res = {}
+    for (o1, i1), (o2, i2) in cmd.find_pairs("off and not hydro", "lig and not hydro", mode=0, cutoff=2.2):
+        d = {}
+        cmd.iterate(f"{o1} and index {i1}", "d.update(chain=chain, resi=resi, resn=resn)", space={"d": d})
+        dd = cmd.get_distance(f"{o1} and index {i1}", f"{o2} and index {i2}")
+        k = (d["chain"], d["resi"])
+        clash_res[k] = min(clash_res.get(k, 9), dd)
+    for row in rows:
+        k = (row["off_chain"], row["off_resi"])
+        if k in clash_res:
+            row["clash"] = f"{clash_res[k]:.2f}"
+    extra = [k for k in clash_res if k not in {(r["off_chain"], r["off_resi"]) for r in rows}]
+    return dict(rows=rows, rms=rms, n_aln=n_aln, extra_clash=extra, clash_res=clash_res)
+
+
+def min_dist(s1, s2):
+    x1, x2 = cmd.get_coords(s1), cmd.get_coords(s2)
+    if x1 is None or x2 is None:
+        return float("nan")
+    return float(np.min(np.linalg.norm(x1[:, None, :] - x2[None, :, :], axis=2)))
+
+
+def style_offtarget(a, sel_info):
+    if not a.no_cartoon:
+        cmd.show("cartoon", "off")
+        cmd.set("cartoon_color", PALETTE["off_cartoon"], "off")
+        cmd.set("cartoon_transparency", 0.7, "off")
+    diff_rows = [r for r in sel_info["rows"] if not r["same"] and r["off_resi"]]
+    for r in diff_rows:
+        base = f"off and chain '{r['off_chain']}' and resi {r['off_resi']}"
+        cmd.show("sticks", f"{base} and not name N+C+O and not hydro")
+        util_cbc(base, PALETTE["off_c"])
+        # make sure the matching target residue is drawn too
+        cmd.show("sticks", f"pocket and chain '{r['chain']}' and resi {r['resi']} and not name N+C+O and not hydro")
+    # identical pocket residues step back so the differences carry the picture
+    keep = [f"(chain '{r['chain']}' and resi {r['resi']})" for r in sel_info["rows"] if not r["same"] or r["clash"]]
+    fade = "pocket" + (" and not (" + " or ".join(keep) + ")" if keep else "")
+    cmd.set("stick_transparency", 0.55, fade)
+    cmd.color("0xBDBDBD", f"({fade}) and elem C")
+    for (ch, ri) in sel_info["clash_res"]:
+        base = f"off and chain '{ch}' and resi {ri}"
+        cmd.show("sticks", f"{base} and not name N+C+O and not hydro")
+        util_cbc(base, PALETTE["clash"])
+
+
+def selectivity_anchors(sel_info, contacts):
+    """labels: differing residues (purple, 'T790/M' style), clashes in red"""
+    out = []
+    multi = len({r["chain"] for r in sel_info["rows"]}) > 1
+    for r in sel_info["rows"]:
+        if r["same"] and not r["clash"]:
+            continue
+        if r["off_resi"] == "":
+            txt = f"{r['one_t']}{r['resi']}/gap"
+        elif r["off_resi"] == r["resi"]:
+            txt = f"{r['one_t']}{r['resi']}{r['one_o']}"
+        else:
+            txt = f"{r['one_t']}{r['resi']}/{r['one_o']}{r['off_resi']}"
+        if multi:
+            txt += f" ({r['chain']})"
+        color = PALETTE["clash"] if r["clash"] else PALETTE["off_c"]
+        if r["clash"]:
+            txt += " clash"
+        base = f"pocket and chain '{r['chain']}' and resi {r['resi']}"
+        sel = f"{base} and name {tip_atom(base)}"
+        out.append((txt, np.asarray(cmd.get_coords(sel)[0], float), sel, color))
+    return out
+
+
+# ---------------------------------------------------------------- captions / legend
+def _font(fs, bold=True):
+    from PIL import ImageFont
+    try:
+        import matplotlib.font_manager as fm
+        return ImageFont.truetype(fm.findfont(fm.FontProperties(family="DejaVu Sans",
+                                                                weight="bold" if bold else "normal")), fs)
+    except Exception:
+        try:
+            return ImageFont.load_default(size=fs)
+        except Exception:
+            return ImageFont.load_default()
+
+
+def hex_rgb(h):
+    h = h.replace("0x", "").replace("#", "")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def draw_text_blocks(png, caption, legend, label_size):
+    """caption lines top-left (bold), legend lines bottom-left as (text, colour) with a swatch"""
+    from PIL import Image, ImageDraw
+    if not caption and not legend:
+        return
+    img = Image.open(png).convert("RGBA")
+    W, H = img.size
+    d = ImageDraw.Draw(img)
+    fs = max(11, int(label_size * 1.15 * W / 640))
+    pad = int(fs * 0.8)
+    f_b, f_n = _font(fs, True), _font(int(fs * 0.82), False)
+    y = pad
+    for line in caption:
+        d.text((pad, y), line, font=f_b, fill=(20, 20, 20, 255), stroke_width=max(2, fs // 8),
+               stroke_fill=(255, 255, 255, 255))
+        y += int(fs * 1.35)
+    if legend:
+        lh = int(fs * 1.15)
+        y = H - pad - lh * len(legend)
+        for text, col in legend:
+            sw = int(fs * 0.6)
+            if col:
+                d.rounded_rectangle((pad, y + lh * 0.2, pad + sw * 2, y + lh * 0.2 + sw), radius=sw // 3,
+                                    fill=hex_rgb(col) + (255,))
+            d.text((pad + sw * 2 + pad // 2, y), text, font=f_n, fill=(40, 40, 40, 255),
+                   stroke_width=max(2, fs // 9), stroke_fill=(255, 255, 255, 255))
+            y += lh
+    img.save(png, dpi=img.info.get("dpi", (300, 300)))
+
+
+# ---------------------------------------------------------------- drawing
+def style(a, contacts):
+    cmd.hide("everything")
+    cmd.bg_color("white")
+    s = cmd.set
+    s("ray_opaque_background", 0 if a.transparent else 1)
+    s("antialias", 2)
+    s("ray_trace_mode", 1 if a.outline else 0)  # outline helps in print
+    s("ray_trace_gain", 0.05)
+    s("ray_shadows", 0)
+    s("ambient", 0.6)
+    s("direct", 0.45)
+    s("reflect", 0.4)
+    s("specular", 0.15)
+    s("depth_cue", 1)
+    s("fog_start", 0.55)
+    s("orthoscopic", 1)
+    s("cartoon_transparency", 0.5)
+    s("cartoon_fancy_helices", 1)
+    s("stick_radius", 0.17)
+    s("valence", 0)
+    s("dash_gap", 0.25)
+    s("dash_length", 0.18)
+    s("dash_radius", 0.09)
+    s("dash_round_ends", 1)
+    s("label_font_id", 7)             # sans bold
+    s("label_color", PALETTE["label"])
+    s("label_outline_color", "white")
+    s("label_shadow_mode", 2)
+    s("float_labels", 1)
+    s("surface_quality", 1)
+
+    # protein
+    if not a.no_cartoon:
+        cmd.show("cartoon", "prot")
+        cmd.color(PALETTE["cartoon"], "prot")
+        cmd.set("cartoon_color", PALETTE["cartoon"], "prot")
+        if a.color_by_chain:
+            chains = cmd.get_chains("prot")
+            for ch, col in zip(chains, CHAIN_COLORS):
+                cmd.set("cartoon_color", col[0], f"prot and chain '{ch}'")
+    if a.surface:
+        # with a surface, only the residues that make contacts get sticks
+        keys = {(c["chain"], c["resi"]) for c in contacts}
+        if keys:
+            cmd.select("contact_res", " or ".join(f"(pocket and chain '{ch}' and resi {r})" for ch, r in keys))
+            cmd.show("sticks", "contact_res and not name N+C+O and not hydro")
+    else:
+        cmd.show("sticks", "pocket and not name N+C+O and not hydro")
+    cmd.show("sticks", "pocket and resn PRO and name N")
+    util_cbc("pocket", PALETTE["res_c"])
+    if a.color_by_chain:
+        for ch, col in zip(cmd.get_chains("prot"), CHAIN_COLORS):
+            cmd.color(col[1], f"pocket and chain '{ch}' and elem C")
+    if a.surface:
+        cmd.create("pocket_surf", "prot and byres (prot within 8 of lig)")
+        cmd.show("surface", "pocket_surf")
+        cmd.color(PALETTE["surface"], "pocket_surf")
+        cmd.set("transparency", 0.55, "pocket_surf")
+
+    # ligand(s)
+    lig_h = "lig and hydro and not (neighbor (elem N+O+S))"
+    cmd.show("sticks", "lig and not (%s)" % lig_h)
+    cmd.set("stick_radius", 0.24, "lig")
+    util_cbc("lig", a.lig_color)
+    if has("ref"):
+        cmd.show("sticks", "ref and not hydro")
+        cmd.set("stick_radius", 0.16, "ref")
+        util_cbc("ref", a.ref_color)
+        cmd.set("stick_transparency", 0.25, "ref")
+
+    if has("bridging_waters"):
+        cmd.show("spheres", "bridging_waters")
+        cmd.set("sphere_scale", 0.25, "bridging_waters")
+        cmd.color("red", "bridging_waters")
+        cmd.distance("water_hb", "bridging_waters", "lig or pocket", cutoff=3.3, mode=2)
+        cmd.color(PALETTE["hbond"], "water_hb")
+        cmd.hide("labels", "water_hb")
+
+    # interactions
+    for k, c in enumerate(contacts):
+        if c["type"] == "H-bond":
+            name = f"hb_{k}"
+            cmd.distance(name, c["a1"], c["a2"])
+            cmd.color(PALETTE["hbond"], name)
+            cmd.hide("labels", name)
+        else:
+            p1, p2 = f"pi_a{k}", f"pi_b{k}"
+            cmd.pseudoatom(p1, pos=c["c1"])
+            cmd.pseudoatom(p2, pos=c["c2"])
+            cmd.distance(f"pi_{k}", p1, p2)
+            cmd.color(PALETTE["pi"], f"pi_{k}")
+            cmd.hide("labels", f"pi_{k}")
+            cmd.hide("everything", f"{p1} or {p2}")
+            cmd.show("dashes", f"pi_{k}")
+
+    # backbone atoms that take part in an H-bond must be visible
+    for c in contacts:
+        if c["type"] == "H-bond" and c["res_atom"] in ("N", "O", "OXT", "H"):
+            cmd.show("sticks", f"pocket and chain '{c['chain']}' and resi {c['resi']} and name N+CA+C+O")
+            cmd.show("sticks", f"pocket and chain '{c['chain']}' and resi {c['resi']} and name H and neighbor name N")
+
+
+def label_anchors(a, contacts):
+    """(text, xyz) for residues to label; drawn later on the png so they never hide behind sticks"""
+    if a.labels == "none":
+        return []
+    if a.labels == "contacts":
+        keys = {(c["chain"], c["resi"]) for c in contacts}
+    else:
+        keys = set()
+        cmd.iterate("pocket and name CA", "keys.add((chain, resi))", space={"keys": keys})
+    multi_chain = len({k[0] for k in keys}) > 1
+    out = []
+    for chain, resi in sorted(keys, key=lambda k: (k[0], int("".join(ch for ch in k[1] if ch.isdigit()) or 0))):
+        base = f"pocket and chain '{chain}' and resi {resi}"
+        names = []
+        cmd.iterate(f"{base} and name CA", "names.append(resn)", space={"names": names})
+        if not names:
+            continue
+        one = THREE2ONE.get(names[0], names[0])
+        txt = f"{one}{resi}" + (f" ({chain})" if multi_chain and chain else "")
+        sel = f"{base} and name {tip_atom(base)}"
+        out.append((txt, np.asarray(cmd.get_coords(sel)[0], float), sel, PALETTE["label"]))
+    return out
+
+
+def bond_samples(sel, n=5):
+    """points along every bond (and atoms) so labels stay off the drawn sticks"""
+    m = cmd.get_model(sel)
+    xyz = np.array([at.coord for at in m.atom], float)
+    if not len(xyz):
+        return xyz
+    pts = [xyz]
+    for b in m.bond:
+        i, j = b.index
+        t = np.linspace(0, 1, n + 2)[1:-1, None]
+        pts.append(xyz[i] + t * (xyz[j] - xyz[i]))
+    return np.vstack(pts)
+
+
+def project(points, view, width, height):
+    """model xyz -> pixel xy for the current PyMOL view (orthoscopic or perspective)"""
+    v = np.asarray(view, float)
+    rot = v[:9].reshape(3, 3)
+    cam = (np.atleast_2d(points) - v[12:15]) @ rot + v[9:12]
+    fov = math.radians(cmd.get_setting_float("field_of_view"))
+    aspect = width / height
+    if cmd.get_setting_int("orthoscopic"):
+        half_h = abs(v[11]) * math.tan(fov / 2)
+        sx, sy = cam[:, 0] / (half_h * aspect), cam[:, 1] / half_h
+    else:
+        z = -cam[:, 2]
+        half_h = z * math.tan(fov / 2)
+        sx, sy = cam[:, 0] / (half_h * aspect), cam[:, 1] / half_h
+    return np.c_[(sx + 1) / 2 * width, (1 - sy) / 2 * height]
+
+
+def draw_labels(png, anchors, view, label_size, avoid_xyz):
+    from PIL import Image, ImageDraw, ImageFont
+    img = Image.open(png).convert("RGBA")
+    W, H = img.size
+    fs = max(10, int(label_size * W / 640))
+    font = None
+    try:
+        import matplotlib.font_manager as fm
+        font = ImageFont.truetype(fm.findfont(fm.FontProperties(family="DejaVu Sans", weight="bold")), fs)
+    except Exception:
+        try:
+            font = ImageFont.load_default(size=fs)
+        except Exception:
+            font = ImageFont.load_default()
+    draw = ImageDraw.Draw(img)
+    pts = project(np.array([x for _, x, _, _ in anchors]), view, W, H) if anchors else []
+    avoid = project(avoid_xyz, view, W, H) if len(avoid_xyz) else np.zeros((0, 2))
+    placed = []
+    r = fs * 1.2
+    halo = max(2, fs // 8)
+    for (txt, _, _, col), (ax, ay) in zip(anchors, pts):
+        l, t, rr, b = draw.textbbox((0, 0), txt, font=font)
+        tw, th = rr - l, b - t
+        best, best_cost = None, 1e18
+        for k in range(16):
+            ang = 2 * math.pi * k / 16
+            for rad in (r, 1.8 * r, 2.6 * r, 3.6 * r):
+                cx, cy = ax + rad * math.cos(ang), ay + rad * math.sin(ang)
+                box = (cx - tw / 2 - 4, cy - th / 2 - 4, cx + tw / 2 + 4, cy + th / 2 + 4)
+                if box[0] < 0 or box[1] < 0 or box[2] > W or box[3] > H:
+                    continue
+                inside = ((avoid[:, 0] > box[0]) & (avoid[:, 0] < box[2]) &
+                          (avoid[:, 1] > box[1]) & (avoid[:, 1] < box[3])).sum()
+                over = sum(max(0, min(box[2], q[2]) - max(box[0], q[0])) *
+                           max(0, min(box[3], q[3]) - max(box[1], q[1])) for q in placed)
+                cost = inside * 400 + over * 2 + rad
+                if cost < best_cost:
+                    best, best_cost = (cx, cy, box), cost
+        if best is None:
+            best = (ax, ay, (ax - tw / 2, ay - th / 2, ax + tw / 2, ay + th / 2))
+        cx, cy, box = best
+        placed.append(box)
+        draw.line([(ax, ay), (cx, cy)], fill=(90, 90, 90, 200), width=max(1, fs // 14))
+        draw.text((cx - tw / 2 - l, cy - th / 2 - t), txt, font=font, fill=hex_rgb(col) + (255,),
+                  stroke_width=halo, stroke_fill=(255, 255, 255, 255))
+    img.save(png, dpi=img.info.get("dpi", (300, 300)))
+
+
+def tip_atom(base):
+    for n in ("NZ", "CZ", "NH2", "OH", "NE2", "OD1", "OE1", "SD", "OG", "OG1", "SG", "CD1", "CG2", "CG", "CB", "CA"):
+        if cmd.count_atoms(f"{base} and name {n}"):
+            return n
+    return "CA"
+
+
+def util_cbc(sel, carbon):
+    cmd.color(carbon, f"({sel}) and elem C")
+    cmd.color("0x3050F8", f"({sel}) and elem N")
+    cmd.color("0xE8212F", f"({sel}) and elem O")
+    cmd.color("0xE6C229", f"({sel}) and elem S")
+    cmd.color("0x2BB673", f"({sel}) and elem F+Cl")
+    cmd.color("0xA52A2A", f"({sel}) and elem Br")
+    cmd.color("0x940094", f"({sel}) and elem I")
+    cmd.color("0xFF8000", f"({sel}) and elem P")
+    cmd.color("white", f"({sel}) and elem H")
+
+
+def set_camera(a):
+    if a.view:
+        txt = open(a.view).read() if os.path.exists(a.view) else a.view
+        vals = [float(x) for x in txt.replace(",", " ").replace("(", " ").replace(")", " ").split()]
+        if len(vals) != 18:
+            sys.exit("--view needs 18 numbers")
+        cmd.set_view(vals)
+        return
+    cmd.orient("lig")
+    if a.turn:
+        for part in a.turn.split(","):
+            ax, deg = part.split(":")
+            cmd.turn(ax.strip(), float(deg))
+    cmd.zoom("lig", a.zoom_buffer, complete=1)
+    if not a.no_clip:
+        # slab just around ligand + pocket so cartoon in front does not hide the ligand
+        cmd.clip("atoms", 2.0, "lig or pocket" + (" or ref" if has("ref") else "")
+                 + (" or (off within 6 of lig)" if has("off") else ""))
+        if a.surface:
+            # cut-away view: drop everything in front of the ligand so the surface cannot cover it
+            v = list(cmd.get_view())
+            rot = np.asarray(v[:9]).reshape(3, 3)
+            cam = (cmd.get_coords("lig") - np.asarray(v[12:15])) @ rot + np.asarray(v[9:12])
+            nearest = -cam[:, 2].max()          # distance from camera to the closest ligand atom
+            v[15] = max(0.1, nearest - 1.0)
+            cmd.set_view(v)
+
+
+# ---------------------------------------------------------------- html
+HTML_TMPL = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>%(title)s</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js"></script>
+<style>body{margin:0;font-family:system-ui,sans-serif}#v{width:100vw;height:88vh;position:relative}
+table{border-collapse:collapse;margin:8px 12px;font-size:13px}td,th{padding:2px 10px;border-bottom:1px solid #ddd;text-align:left}</style>
+</head><body><div id="v"></div>
+<table><tr><th>type</th><th>residue</th><th>atoms</th><th>dist (Å)</th></tr>%(rows)s</table>
+<script>
+const prot = %(prot)s, lig = %(lig)s, ref = %(ref)s, contacts = %(contacts)s, pocket = %(pocket)s;
+const v = $3Dmol.createViewer("v", {backgroundColor: "white"});
+const p = v.addModel(prot, "pdb");
+p.setStyle({}, {cartoon: {color: "#d9d9d9", opacity: 0.6}});
+p.setStyle({resi: pocket, not: {or: [{atom: ["N", "C", "O"]}, {elem: "H"}]}}, {cartoon: {color: "#d9d9d9", opacity: 0.6},
+  stick: {radius: 0.15, colorscheme: {prop: "elem", map: {C: "#b0b0b0", N: "#3050F8", O: "#E8212F", S: "#E6C229"}}}});
+const l = v.addModel(lig, "sdf");
+l.setStyle({not: {elem: "H"}}, {stick: {radius: 0.25, colorscheme: {prop: "elem", map: {C: "%(ligc)s", N: "#3050F8", O: "#E8212F", S: "#E6C229", F: "#2BB673", Cl: "#2BB673", H: "#ffffff"}}}});
+if (ref) { const r = v.addModel(ref, "sdf"); r.setStyle({not: {elem: "H"}}, {stick: {radius: 0.14, opacity: 0.8, colorscheme: {prop: "elem", map: {C: "%(refc)s", N: "#3050F8", O: "#E8212F"}}}}); }
+for (const c of contacts) {
+  v.addCylinder({start: c.p1, end: c.p2, radius: 0.06, dashed: true, fromCap: 1, toCap: 1,
+                 color: c.type === "H-bond" ? "#E69F00" : "#009E73"});
+}
+const labelled = new Set();
+for (const c of contacts) {
+  const key = c.chain + c.resi; if (labelled.has(key)) continue; labelled.add(key);
+  v.addLabel(c.label, {position: c.lp, fontColor: "#222", backgroundColor: "white", backgroundOpacity: 0.7, fontSize: 13});
+}
+v.zoomTo({model: 1}); v.zoom(0.8); v.render();
+</script></body></html>"""
+
+
+def write_html(a, contacts, path):
+    def atom_xyz(sel):
+        return [round(float(x), 3) for x in cmd.get_coords(sel)[0]]
+
+    prot_txt = cmd.get_pdbstr("prot")
+    lig_txt = cmd.get_str("mol", "lig")
+    ref_txt = cmd.get_str("mol", "ref") if has("ref") else ""
+    pocket = set()
+    cmd.iterate("pocket and name CA", "pocket.add(int(resv))", space={"pocket": pocket})
+    js_contacts, rows = [], []
+    for c in contacts:
+        if c["type"] == "H-bond":
+            p1, p2 = atom_xyz(c["a1"]), atom_xyz(c["a2"])
+        else:
+            p1, p2 = c["c1"], c["c2"]
+        lab = f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}'
+        tip = tip_atom(f"pocket and chain '{c['chain']}' and resi {c['resi']}")
+        lp = atom_xyz(f"pocket and chain '{c['chain']}' and resi {c['resi']} and name {tip}")
+        js_contacts.append(dict(type=c["type"], p1=dict(zip("xyz", p1)), p2=dict(zip("xyz", p2)),
+                                chain=c["chain"], resi=c["resi"], label=lab, lp=dict(zip("xyz", lp))))
+        rows.append(f'<tr><td>{c["type"]}</td><td>{c["resn"]}{c["resi"]} {c["chain"]}</td>'
+                    f'<td>{c["lig_atom"]} – {c["res_atom"]}</td><td>{c["dist"]}</td></tr>')
+    html = HTML_TMPL % dict(
+        title=os.path.basename(path), prot=json.dumps(prot_txt), lig=json.dumps(lig_txt),
+        ref=json.dumps(ref_txt) if ref_txt else "null", contacts=json.dumps(js_contacts),
+        pocket=json.dumps(sorted(pocket)), rows="".join(rows), ligc="#" + a.lig_color[2:],
+        refc="#" + a.ref_color[2:])
+    open(path, "w").write(html)
+
+
+# ---------------------------------------------------------------- main
+def main(argv=None):
+    a = parse_args(argv)
+    for k in ("lig_color", "ref_color", "hl_color"):
+        v = getattr(a, k)
+        if v.startswith("#"):
+            setattr(a, k, "0x" + v[1:])
+    if a.highlight_diff and not a.ref:
+        sys.exit("--highlight-diff needs --ref (the parent compound, in the same frame)")
+    load_inputs(a)
+    cmd.select("pocket", f"prot and byres (prot within {a.pocket_cutoff} of lig)")
+    contacts = find_contacts(a)
+
+    diff, cmp_rows, sel_info = None, [], None
+    legend = []
+    if a.highlight_diff:
+        diff = compute_diff()
+        cmd.select("pocket_ref", f"prot and byres (prot within {a.pocket_cutoff} of ref)")
+        par_contacts = find_contacts(a, lig="ref", pocket="pocket_ref")
+        cmp_rows = compare_contacts(contacts, par_contacts)
+        if not a.no_legend:
+            gained = sorted({f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}' for st, c in cmp_rows if st == "gained"})
+            lost = sorted({f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}' for st, c in cmp_rows if st == "lost"})
+            ch = []
+            if diff["changed"]:
+                ch.append("+" + diff["added_str"])
+            if diff["removed"]:
+                ch.append("−" + diff["removed_str"])
+            legend.append(("changed atoms: " + ("  ".join(ch) if ch else "none (same compound)"), a.hl_color))
+            legend.append(("parent (grey)", PALETTE["parent_c"]))
+            if diff["removed"]:
+                legend.append(("atoms only the parent has", a.ref_color))
+            if gained:
+                legend.append(("gained: " + ", ".join(gained), PALETTE["hbond"]))
+            if lost:
+                legend.append(("lost: " + ", ".join(lost), PALETTE["lost"]))
+            if diff["core_rmsd"] > 1.0:
+                legend.append((f"common core moved {diff['core_rmsd']:.1f} Å vs parent", PALETTE["clash"]))
+    if a.offtarget:
+        sel_info = setup_offtarget(a)
+        if not a.no_legend:
+            nd = sum(not r["same"] for r in sel_info["rows"])
+            legend.append((f"{a.target_name} (grey) vs {a.offtarget_name} (purple): "
+                           f"{nd}/{len(sel_info['rows'])} pocket residues differ", PALETTE["off_c"]))
+            if sel_info["clash_res"]:
+                legend.append((f"{a.offtarget_name} atoms < 2.2 Å from ligand", PALETTE["clash"]))
+
+    style(a, contacts)
+    if diff:
+        style_diff(a, diff, cmp_rows)
+    if sel_info:
+        style_offtarget(a, sel_info)
+    set_camera(a)
+    cmd.deselect()
+
+    anchors = label_anchors(a, contacts)
+    if diff and a.labels != "none":
+        have = {x[2].split(" and name ")[0] for x in anchors}
+        multi = len({c["chain"] for c in contacts} | {c["chain"] for _, c in cmp_rows}) > 1
+        for st, c in cmp_rows:
+            if st != "lost":
+                continue
+            base = f"prot and chain '{c['chain']}' and resi {c['resi']}"
+            if f"pocket and chain '{c['chain']}' and resi {c['resi']}" in have or base in have:
+                continue
+            have.add(base)
+            txt = f"{THREE2ONE.get(c['resn'], c['resn'])}{c['resi']}" + (f" ({c['chain']})" if multi else "")
+            sel = f"{base} and name {tip_atom(base)}"
+            anchors.append((txt, np.asarray(cmd.get_coords(sel)[0], float), sel, "0x8A8A8A"))
+    if sel_info and a.labels != "none":
+        sa = selectivity_anchors(sel_info, contacts)
+        taken = {x[2].split(" and name ")[0] for x in sa}
+        anchors = [x for x in anchors if x[2].split(" and name ")[0] not in taken] + sa
+    stem = os.path.splitext(a.out)[0]
+    cmd.png(a.out, width=a.width, height=a.height, dpi=a.dpi, ray=0 if a.no_ray else 1)
+    view = cmd.get_view()
+    avoid = bond_samples("lig and not hydro")
+    draw_labels(a.out, anchors, view, a.label_size, avoid if avoid is not None else [])
+    draw_text_blocks(a.out, a.caption, legend, a.label_size)
+    # put labels in the session too, for hand editing in PyMOL
+    for txt, _, sel, _ in anchors:
+        cmd.label(sel, json.dumps(txt))
+    cmd.set("label_size", a.label_size)
+    cmd.save(stem + ".pse")
+    with open(stem + "_view.txt", "w") as f:
+        f.write(", ".join(f"{x:.6f}" for x in cmd.get_view()) + "\n")
+
+    changed = set(diff["changed"]) if diff else set()
+    def on_changed(c):
+        if not diff:
+            return ""
+        if c["type"] == "H-bond":
+            return "yes" if c.get("lig_index") in changed else "no"
+        return "yes" if set(c.get("ring_index", [])) & changed else "no"
+    def resnum(c):
+        return int("".join(ch for ch in c["resi"] if ch.isdigit()) or 0)
+    with open(stem + "_contacts.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["type", "chain", "resn", "resi", "residue_atom", "ligand_atom", "distance_A"]
+                   + (["on_changed_part"] if diff else []))
+        for c in sorted(contacts, key=lambda c: (c["type"], c["chain"], resnum(c))):
+            w.writerow([c["type"], c["chain"], c["resn"], c["resi"], c["res_atom"], c["lig_atom"], c["dist"]]
+                       + ([on_changed(c)] if diff else []))
+    if diff:
+        with open(stem + "_diff.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["status", "type", "chain", "resn", "resi", "residue_atom", "ligand_atom", "distance_A"])
+            order = {"gained": 0, "lost": 1, "kept": 2}
+            for st, c in sorted(cmp_rows, key=lambda r: (order[r[0]], resnum(r[1]))):
+                w.writerow([st, c["type"], c["chain"], c["resn"], c["resi"], c["res_atom"], c["lig_atom"], c["dist"]])
+    if sel_info:
+        with open(stem + "_selectivity.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["chain", "resn", "resi", "off_chain", "off_resn", "off_resi", "identical",
+                        "min_dist_to_ligand_A", "offtarget_clash_A"])
+            for r in sel_info["rows"]:
+                w.writerow([r["chain"], r["resn"], r["resi"], r["off_chain"], r["off_resn"], r["off_resi"],
+                            "yes" if r["same"] else "no", r["min_dist_lig"], r["clash"]])
+    if a.html:
+        write_html(a, contacts, stem + ".html")
+
+    n_hb = sum(c["type"] == "H-bond" for c in contacts)
+    n_pi = len(contacts) - n_hb
+    n_res = cmd.count_atoms("pocket and name CA")
+    print(f"wrote {a.out}  ({n_res} pocket residues, {n_hb} H-bonds, {n_pi} pi contacts)")
+    for c in contacts:
+        print(f"  {c['type']:<20} {c['resn']}{c['resi']}{(' ' + c['chain']) if c['chain'] else ''}"
+              f"  {c['lig_atom']}-{c['res_atom']}  {c['dist']} Å")
+    if diff:
+        print(f"[diff] common atoms {diff['n_common']}, added {diff['added_str']}, removed {diff['removed_str']}, "
+              f"core RMSD {diff['core_rmsd']:.2f} Å")
+        for st, c in cmp_rows:
+            if st != "kept":
+                print(f"  {st:<6} {c['type']:<20} {c['resn']}{c['resi']} {c['res_atom']}  {c['dist']} Å")
+    if sel_info:
+        print(f"[selectivity] pocket superposition RMSD {sel_info['rms']:.2f} Å over {sel_info['n_aln']} atoms")
+        for r in sel_info["rows"]:
+            if not r["same"] or r["clash"]:
+                print(f"  {r['resn']}{r['resi']} -> {r['off_resn']}{r['off_resi']}"
+                      f"  (min dist to ligand {r['min_dist_lig']} Å){'  CLASH ' + r['clash'] + ' Å' if r['clash'] else ''}")
+    return dict(out=a.out, contacts=contacts, diff=diff, cmp=cmp_rows, sel=sel_info)
+
+
+if __name__ == "__main__":
+    main()
