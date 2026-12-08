@@ -10,6 +10,9 @@
 | many poses or an analog series, same camera, values under each cell | `scripts/grid_poses.py --protein rec.pdb --ligands series.sdf --value-tag IC50_nM --sort asc` |
 | selectivity: target vs off-target pocket, differing residues and clashes | `... --offtarget offtarget.pdb` |
 
+Looks: `--style clean|paper|slide|dark|maestro|focus`, or `--style-file my.json` to override any colour or
+size on top of a preset (see `styles/example_lab.json`).
+
 Every run also writes a PyMOL session (`.pse`), the camera (`_view.txt`) and CSVs of the interactions.
 See `SKILL.md` for all flags and the workflow.
 
@@ -32,6 +35,10 @@ Rendered from ProLIF's bundled docking test system; the analogs, scores, IC50s a
 | ![new vs parent](examples/new_vs_parent.png) | ![selectivity](examples/selectivity.png) |
 
 ![series grid](examples/series_grid.png)
+
+Style presets (clean, paper, slide / dark, maestro, focus):
+
+![style presets](examples/style_presets.png)
 
 ## Limits
 

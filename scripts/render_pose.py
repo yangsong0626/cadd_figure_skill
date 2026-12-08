@@ -60,6 +60,88 @@ PALETTE = {
     "clash": "0xD32F2F",
 }
 
+
+# ---------------------------------------------------------------- styles
+# rendering knobs that are not colours; PALETTE above holds the colours. Both are overridden by
+# --style <preset> and then by --style-file <json>.
+STYLE = {
+    "bg": "0xFFFFFF",
+    "outline": False,          # black outlines (ray_trace_mode 1)
+    "outline_gain": 0.05,
+    "ambient": 0.6, "direct": 0.45, "reflect": 0.4, "specular": 0.15,
+    "fog": True, "fog_start": 0.55,
+    "cartoon_transparency": 0.5,
+    "res_radius": 0.17, "lig_radius": 0.24, "ref_radius": 0.16,
+    "dash_radius": 0.09, "dash_gap": 0.25, "dash_length": 0.18,
+    "label_size": 13,          # viewport px, scales with the output width
+    "halo": "0xFFFFFF",        # outline around label / caption text
+    "text": "0x141414",        # caption text
+    "legend_text": "0x282828",
+    "leader": "0x5A5A5A",      # label leader lines
+    "fade_c": "0xBDBDBD",      # identical residues in selectivity mode
+    "surface_transparency": 0.55,
+    "res_hetero": None,        # None = element colours on residues; a colour = grey them out
+}
+
+STYLE_PRESETS = {
+    "clean": ("default: light cartoon, teal ligand, no outlines", {}),
+    "paper": ("journal figure: outlines, thinner sticks, smaller labels, no fog", {
+        "outline": True, "outline_gain": 0.02, "fog": False, "cartoon_transparency": 0.6,
+        "res_radius": 0.14, "lig_radius": 0.21, "ref_radius": 0.14, "dash_radius": 0.07,
+        "label_size": 12, "cartoon": "0xD5D9DF", "res_c": "0xADADAD",
+    }),
+    "slide": ("talks: thick sticks, big labels, stronger colours", {
+        "res_radius": 0.21, "lig_radius": 0.32, "ref_radius": 0.2, "dash_radius": 0.13,
+        "dash_gap": 0.3, "dash_length": 0.25, "label_size": 17, "cartoon_transparency": 0.4,
+        "lig_c": "0x00A896", "hbond": "0xF29E00", "pi": "0x00A86B", "cartoon": "0xBFC6D1",
+    }),
+    "dark": ("dark background for black slide templates", {
+        "bg": "0x14171C", "ambient": 0.5, "direct": 0.55, "fog_start": 0.45,
+        "cartoon_transparency": 0.45, "halo": "0x14171C", "text": "0xF2F2F2",
+        "legend_text": "0xE6E6E6", "leader": "0xB0B0B0", "fade_c": "0x555B66",
+        "cartoon": "0x4A5260", "res_c": "0xA9AFB8", "lig_c": "0x4FD1C5", "ref_c": "0xFF8A65",
+        "hbond": "0xFFD166", "pi": "0x06D6A0", "label": "0xF2F2F2", "surface": "0x3A404A",
+        "parent_c": "0x7A808A", "lost": "0x808080", "hl": "0xFF4FA3",
+        "off_cartoon": "0x5B4B73", "off_c": "0xB39DDB", "clash": "0xFF5252",
+    }),
+    "maestro": ("Maestro-like: green ligand, grey ribbon, yellow H-bonds, cyan pi", {
+        "cartoon_transparency": 0.3, "cartoon": "0xDCDCDC", "res_c": "0x9A9A9A",
+        "lig_c": "0x3CB043", "hbond": "0xE6C200", "pi": "0x1E90FF", "res_radius": 0.14,
+        "lig_radius": 0.22, "dash_radius": 0.08,
+    }),
+    "focus": ("everything grey except the ligand and its interactions", {
+        "cartoon_transparency": 0.65, "cartoon": "0xE2E2E2", "res_c": "0xC2C2C2",
+        "res_hetero": "0xB5B5B5", "label": "0x555555", "fog_start": 0.45,
+    }),
+}
+
+
+def resolve_style(name="clean", style_file=None):
+    """merged (palette, style) dicts for a preset plus an optional JSON override file"""
+    pal, sty = dict(PALETTE), dict(STYLE)
+    overrides = {}
+    if style_file:
+        with open(style_file) as f:
+            overrides = json.load(f)
+        name = overrides.pop("base", name) if name in (None, "clean") else name
+    if name not in STYLE_PRESETS:
+        sys.exit(f"unknown --style {name}; choose from {', '.join(STYLE_PRESETS)}")
+    for src in (STYLE_PRESETS[name][1], overrides):
+        for k, v in src.items():
+            if k in pal:
+                pal[k] = v.replace("#", "0x") if isinstance(v, str) else v
+            elif k in sty:
+                sty[k] = v.replace("#", "0x") if isinstance(v, str) and v.startswith("#") else v
+            elif k != "base":
+                print(f"[style] ignoring unknown key {k!r}")
+    return pal, sty
+
+
+def apply_style(name="clean", style_file=None):
+    pal, sty = resolve_style(name, style_file)
+    PALETTE.update(pal)
+    STYLE.update(sty)
+
 # (cartoon, pocket carbons) per chain: blue-grey, sand, lilac, sage
 CHAIN_COLORS = [("0xB8C7DC", "0x7F93B0"), ("0xE3D3B5", "0xB39A6B"),
                 ("0xD5C6E0", "0x9C86B3"), ("0xC4D9C4", "0x7FA37F")]
@@ -106,13 +188,17 @@ def parse_args(argv=None):
     look.add_argument("--pocket-cutoff", type=float, default=4.5, help="residues within this many Å of the ligand")
     look.add_argument("--hbond-cutoff", type=float, default=3.5)
     look.add_argument("--labels", choices=["contacts", "all", "none"], default="contacts")
-    look.add_argument("--label-size", type=int, default=13, help="label size (viewport px; scales with output)")
+    look.add_argument("--label-size", type=int, help="label size (viewport px, scales with output; default from the style)")
     look.add_argument("--surface", action="store_true", help="transparent pocket surface")
     look.add_argument("--no-cartoon", action="store_true")
     look.add_argument("--no-clip", action="store_true", help="do not clip protein in front of the ligand")
     look.add_argument("--transparent", action="store_true", help="transparent background")
-    look.add_argument("--lig-color", default=PALETTE["lig_c"])
-    look.add_argument("--ref-color", default=PALETTE["ref_c"])
+    look.add_argument("--style", default="clean", help="look preset: " + ", ".join(STYLE_PRESETS) +
+                      " (see --list-styles)")
+    look.add_argument("--style-file", help='JSON overriding preset keys, e.g. {"base": "paper", "lig_c": "#F4A261"}')
+    look.add_argument("--list-styles", action="store_true", help="print the presets and exit")
+    look.add_argument("--lig-color", help="ligand carbons (default from the style)")
+    look.add_argument("--ref-color")
     look.add_argument("--color-by-chain", action="store_true",
                       help="soft colour per protein chain (ternary complexes: E3 vs target)")
     look.add_argument("--show-waters", action="store_true", help="show waters bridging ligand and protein")
@@ -124,7 +210,7 @@ def parse_args(argv=None):
     look.add_argument("--no-ray", action="store_true", help="skip ray tracing (fast draft)")
     look.add_argument("--caption", action="append", default=[], help="caption line, top-left (repeatable)")
     look.add_argument("--no-legend", action="store_true", help="no automatic legend in diff/selectivity mode")
-    look.add_argument("--hl-color", default=PALETTE["hl"])
+    look.add_argument("--hl-color")
     return p.parse_args(argv)
 
 
@@ -497,7 +583,7 @@ def style_offtarget(a, sel_info):
     keep = [f"(chain '{r['chain']}' and resi {r['resi']})" for r in sel_info["rows"] if not r["same"] or r["clash"]]
     fade = "pocket" + (" and not (" + " or ".join(keep) + ")" if keep else "")
     cmd.set("stick_transparency", 0.55, fade)
-    cmd.color("0xBDBDBD", f"({fade}) and elem C")
+    cmd.color(STYLE["fade_c"], f"({fade}) and elem C")
     for (ch, ri) in sel_info["clash_res"]:
         base = f"off and chain '{ch}' and resi {ri}"
         cmd.show("sticks", f"{base} and not name N+C+O and not hydro")
@@ -560,8 +646,8 @@ def draw_text_blocks(png, caption, legend, label_size):
     f_b, f_n = _font(fs, True), _font(int(fs * 0.82), False)
     y = pad
     for line in caption:
-        d.text((pad, y), line, font=f_b, fill=(20, 20, 20, 255), stroke_width=max(2, fs // 8),
-               stroke_fill=(255, 255, 255, 255))
+        d.text((pad, y), line, font=f_b, fill=hex_rgb(STYLE["text"]) + (255,), stroke_width=max(2, fs // 8),
+               stroke_fill=hex_rgb(STYLE["halo"]) + (255,))
         y += int(fs * 1.35)
     if legend:
         lh = int(fs * 1.15)
@@ -571,8 +657,8 @@ def draw_text_blocks(png, caption, legend, label_size):
             if col:
                 d.rounded_rectangle((pad, y + lh * 0.2, pad + sw * 2, y + lh * 0.2 + sw), radius=sw // 3,
                                     fill=hex_rgb(col) + (255,))
-            d.text((pad + sw * 2 + pad // 2, y), text, font=f_n, fill=(40, 40, 40, 255),
-                   stroke_width=max(2, fs // 9), stroke_fill=(255, 255, 255, 255))
+            d.text((pad + sw * 2 + pad // 2, y), text, font=f_n, fill=hex_rgb(STYLE["legend_text"]) + (255,),
+                   stroke_width=max(2, fs // 9), stroke_fill=hex_rgb(STYLE["halo"]) + (255,))
             y += lh
     img.save(png, dpi=img.info.get("dpi", (300, 300)))
 
@@ -580,27 +666,27 @@ def draw_text_blocks(png, caption, legend, label_size):
 # ---------------------------------------------------------------- drawing
 def style(a, contacts):
     cmd.hide("everything")
-    cmd.bg_color("white")
+    cmd.bg_color(STYLE["bg"])
     s = cmd.set
     s("ray_opaque_background", 0 if a.transparent else 1)
     s("antialias", 2)
-    s("ray_trace_mode", 1 if a.outline else 0)  # outline helps in print
-    s("ray_trace_gain", 0.05)
+    s("ray_trace_mode", 1 if (a.outline or STYLE["outline"]) else 0)  # outline helps in print
+    s("ray_trace_gain", STYLE["outline_gain"])
     s("ray_shadows", 0)
-    s("ambient", 0.6)
-    s("direct", 0.45)
-    s("reflect", 0.4)
-    s("specular", 0.15)
-    s("depth_cue", 1)
-    s("fog_start", 0.55)
+    s("ambient", STYLE["ambient"])
+    s("direct", STYLE["direct"])
+    s("reflect", STYLE["reflect"])
+    s("specular", STYLE["specular"])
+    s("depth_cue", 1 if STYLE["fog"] else 0)
+    s("fog_start", STYLE["fog_start"])
     s("orthoscopic", 1)
-    s("cartoon_transparency", 0.5)
+    s("cartoon_transparency", STYLE["cartoon_transparency"])
     s("cartoon_fancy_helices", 1)
-    s("stick_radius", 0.17)
+    s("stick_radius", STYLE["res_radius"])
     s("valence", 0)
-    s("dash_gap", 0.25)
-    s("dash_length", 0.18)
-    s("dash_radius", 0.09)
+    s("dash_gap", STYLE["dash_gap"])
+    s("dash_length", STYLE["dash_length"])
+    s("dash_radius", STYLE["dash_radius"])
     s("dash_round_ends", 1)
     s("label_font_id", 7)             # sans bold
     s("label_color", PALETTE["label"])
@@ -628,6 +714,8 @@ def style(a, contacts):
         cmd.show("sticks", "pocket and not name N+C+O and not hydro")
     cmd.show("sticks", "pocket and resn PRO and name N")
     util_cbc("pocket", PALETTE["res_c"])
+    if STYLE["res_hetero"]:
+        cmd.color(STYLE["res_hetero"], "pocket and not elem C")
     if a.color_by_chain:
         for ch, col in zip(cmd.get_chains("prot"), CHAIN_COLORS):
             cmd.color(col[1], f"pocket and chain '{ch}' and elem C")
@@ -635,16 +723,16 @@ def style(a, contacts):
         cmd.create("pocket_surf", "prot and byres (prot within 8 of lig)")
         cmd.show("surface", "pocket_surf")
         cmd.color(PALETTE["surface"], "pocket_surf")
-        cmd.set("transparency", 0.55, "pocket_surf")
+        cmd.set("transparency", STYLE["surface_transparency"], "pocket_surf")
 
     # ligand(s)
     lig_h = "lig and hydro and not (neighbor (elem N+O+S))"
     cmd.show("sticks", "lig and not (%s)" % lig_h)
-    cmd.set("stick_radius", 0.24, "lig")
+    cmd.set("stick_radius", STYLE["lig_radius"], "lig")
     util_cbc("lig", a.lig_color)
     if has("ref"):
         cmd.show("sticks", "ref and not hydro")
-        cmd.set("stick_radius", 0.16, "ref")
+        cmd.set("stick_radius", STYLE["ref_radius"], "ref")
         util_cbc("ref", a.ref_color)
         cmd.set("stick_transparency", 0.25, "ref")
 
@@ -777,9 +865,9 @@ def draw_labels(png, anchors, view, label_size, avoid_xyz):
             best = (ax, ay, (ax - tw / 2, ay - th / 2, ax + tw / 2, ay + th / 2))
         cx, cy, box = best
         placed.append(box)
-        draw.line([(ax, ay), (cx, cy)], fill=(90, 90, 90, 200), width=max(1, fs // 14))
+        draw.line([(ax, ay), (cx, cy)], fill=hex_rgb(STYLE["leader"]) + (200,), width=max(1, fs // 14))
         draw.text((cx - tw / 2 - l, cy - th / 2 - t), txt, font=font, fill=hex_rgb(col) + (255,),
-                  stroke_width=halo, stroke_fill=(255, 255, 255, 255))
+                  stroke_width=halo, stroke_fill=hex_rgb(STYLE["halo"]) + (255,))
     img.save(png, dpi=img.info.get("dpi", (300, 300)))
 
 
@@ -840,7 +928,7 @@ table{border-collapse:collapse;margin:8px 12px;font-size:13px}td,th{padding:2px 
 <table><tr><th>type</th><th>residue</th><th>atoms</th><th>dist (Å)</th></tr>%(rows)s</table>
 <script>
 const prot = %(prot)s, lig = %(lig)s, ref = %(ref)s, contacts = %(contacts)s, pocket = %(pocket)s;
-const v = $3Dmol.createViewer("v", {backgroundColor: "white"});
+const v = $3Dmol.createViewer("v", {backgroundColor: "%(bg)s"});
 const p = v.addModel(prot, "pdb");
 p.setStyle({}, {cartoon: {color: "#d9d9d9", opacity: 0.6}});
 p.setStyle({resi: pocket, not: {or: [{atom: ["N", "C", "O"]}, {elem: "H"}]}}, {cartoon: {color: "#d9d9d9", opacity: 0.6},
@@ -855,7 +943,7 @@ for (const c of contacts) {
 const labelled = new Set();
 for (const c of contacts) {
   const key = c.chain + c.resi; if (labelled.has(key)) continue; labelled.add(key);
-  v.addLabel(c.label, {position: c.lp, fontColor: "#222", backgroundColor: "white", backgroundOpacity: 0.7, fontSize: 13});
+  v.addLabel(c.label, {position: c.lp, fontColor: "%(labc)s", backgroundColor: "%(bg)s", backgroundOpacity: 0.7, fontSize: 13});
 }
 v.zoomTo({model: 1}); v.zoom(0.8); v.render();
 </script></body></html>"""
@@ -886,7 +974,8 @@ def write_html(a, contacts, path):
     html = HTML_TMPL % dict(
         title=os.path.basename(path), prot=json.dumps(prot_txt), lig=json.dumps(lig_txt),
         ref=json.dumps(ref_txt) if ref_txt else "null", contacts=json.dumps(js_contacts),
-        pocket=json.dumps(sorted(pocket)), rows="".join(rows), ligc="#" + a.lig_color[2:],
+        pocket=json.dumps(sorted(pocket)), rows="".join(rows), bg="#" + STYLE["bg"][2:],
+        labc="#" + PALETTE["label"][2:], ligc="#" + a.lig_color[2:],
         refc="#" + a.ref_color[2:])
     open(path, "w").write(html)
 
@@ -894,6 +983,15 @@ def write_html(a, contacts, path):
 # ---------------------------------------------------------------- main
 def main(argv=None):
     a = parse_args(argv)
+    if a.list_styles:
+        for k, (desc, _) in STYLE_PRESETS.items():
+            print(f"{k:<9} {desc}")
+        return
+    apply_style(a.style, a.style_file)
+    a.lig_color = a.lig_color or PALETTE["lig_c"]
+    a.ref_color = a.ref_color or PALETTE["ref_c"]
+    a.hl_color = a.hl_color or PALETTE["hl"]
+    a.label_size = a.label_size or STYLE["label_size"]
     for k in ("lig_color", "ref_color", "hl_color"):
         v = getattr(a, k)
         if v.startswith("#"):

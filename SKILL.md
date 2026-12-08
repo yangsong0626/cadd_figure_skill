@@ -47,6 +47,7 @@ Look/camera flags:
 - `--color-by-chain` soft colour per chain — ternary complexes (E3 vs target), dimer interfaces
 - `--show-waters` waters bridging ligand and protein
 - `--caption "cmpd 12   IC50 3 nM"` top-left caption, repeatable for more lines
+- `--style clean|paper|slide|dark|maestro|focus`, `--style-file my.json` (see Styles below)
 - `--lig-color "#F4A261"`, `--ref-color`, `--hl-color`
 - `--turn y:30,x:-15` rotate after the automatic orient; `--zoom-buffer 8` shows more pocket (default 5 Å)
 - `--view fig_view.txt` reuse an exact camera (every run writes one)
@@ -103,6 +104,33 @@ render_pose.py --protein target.pdb --ligand lig.sdf --offtarget offtarget.pdb \
   not "cannot bind"; say that when reporting.
 - Use an off-target structure in a comparable state (same DFG/αC state for kinases, holo if possible).
 
+## Styles — `--style` / `--style-file`
+
+Both scripts take `--style <preset>` (`render_pose.py --list-styles` prints them):
+
+| preset | for |
+|---|---|
+| `clean` (default) | general use: light cartoon, teal ligand, no outlines |
+| `paper` | journal figures: outlines, thinner sticks, smaller labels, no fog |
+| `slide` | talks: thick sticks, big labels, stronger colours |
+| `dark` | black slide templates: dark background, light text and halos |
+| `maestro` | Maestro-like: green ligand, grey ribbon, yellow H-bonds, blue π |
+| `focus` | everything grey except the ligand and its interactions |
+
+`--style-file my.json` overrides any key on top of a preset — keep one per group or journal:
+```json
+{"base": "paper", "lig_c": "#F4A261", "hbond": "#1D4ED8", "label_size": 14}
+```
+Colour keys: `lig_c ref_c res_c cartoon hbond pi surface label hl parent_c lost off_cartoon off_c clash`.
+Render keys: `bg outline outline_gain ambient direct reflect specular fog fog_start cartoon_transparency
+res_radius lig_radius ref_radius dash_radius dash_gap dash_length label_size halo text legend_text leader
+fade_c surface_transparency res_hetero` (a colour for `res_hetero` greys out residue heteroatoms).
+`styles/example_lab.json` is a starting point. Explicit flags (`--lig-color`, `--label-size`, `--outline`)
+win over the style. In `grid_poses.py` the style also sets the sheet background and caption colours.
+
+When someone asks for "a different look", "make it darker", "for a poster/paper/slides", pick the preset;
+when they describe their own colours, write a style file so later figures match.
+
 ## Workflow
 
 1. Pick the figure type from the table above; don't ask when the request already says.
@@ -123,9 +151,9 @@ Salt bridges, halogen bonds, cation–π, metal coordination and hydrophobic con
 Growth vectors / empty-pocket maps, property-coloured surfaces and 2D interaction diagrams are other
 figure types — not in this skill yet.
 
-## Style defaults
+## Default look (`clean`)
 
 Light grey-blue semi-transparent cartoon, grey pocket carbons, teal ligand carbons, orange dashed H-bonds,
-green dashed π contacts, magenta for changed atoms, purple for off-target, red for clashes, white-haloed
+green dashed π contacts, magenta for changed atoms, purple for off-target, red for clashes, haloed
 sans-serif labels with leader lines, orthoscopic camera, light fog, nonpolar H hidden. Okabe-Ito-based,
-colour-blind safe. Edit `PALETTE` at the top of `render_pose.py` to restyle for a group or journal.
+colour-blind safe. Presets live in `STYLE_PRESETS` in `render_pose.py`; prefer a style file over editing them.

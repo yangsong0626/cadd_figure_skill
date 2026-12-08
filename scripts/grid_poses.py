@@ -48,6 +48,8 @@ def parse_args():
     p.add_argument("--view", help="camera from an earlier *_view.txt (otherwise fitted to all poses)")
     p.add_argument("--zoom-buffer", type=float, default=1.0, help="Å around the union of all poses")
     p.add_argument("--jobs", type=int, default=max(1, min(4, os.cpu_count() or 1)))
+    p.add_argument("--style", default="clean", help="look preset (render_pose.py --list-styles)")
+    p.add_argument("--style-file", help="JSON style override (see render_pose.py)")
     p.add_argument("--render-args", default="", help='extra flags for render_pose.py, e.g. "--surface"')
     p.add_argument("--no-ray", action="store_true", help="fast draft")
     p.add_argument("--title", help="title line above the grid")
@@ -127,7 +129,11 @@ def shared_view(a, cell_files, view_path):
 def render_cell(a, i, lig_file, cell_png, view_path, W, H):
     args = [sys.executable, RENDER, "--protein", a.protein, "--ligand", lig_file, "-o", cell_png,
             "--view", view_path, "--width", str(W), "--height", str(H), "--labels", a.labels,
-            "--no-legend", "--label-size", "15"]
+            "--no-legend", "--style", a.style]
+    if a.style_file:
+        args += ["--style-file", a.style_file]
+    if "--label-size" not in a.render_args:
+        args += ["--label-size", str(int(a._sty["label_size"]) + 2)]
     if a.ref:
         args += ["--ref", a.ref]
         if a.highlight_diff:
@@ -187,8 +193,20 @@ def fit(draw, text, f, maxw):
     return text + "…"
 
 
+def _rgb(h):
+    h = h.replace("0x", "").replace("#", "")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
 def assemble(a, cells, W, H, out):
     from PIL import Image, ImageDraw
+    bg, fg = _rgb(a._sty["bg"]), _rgb(a._sty["text"])
+    dark = sum(bg) < 3 * 128
+    sub = (170, 170, 170) if dark else (90, 90, 90)
+    frame = (70, 74, 80) if dark else (220, 220, 220)
+    hb_c, pi_c = _rgb(a._pal["hbond"]), _rgb(a._pal["pi"])
+    if not dark:  # darker versions of the dash colours read better as small text on white
+        hb_c, pi_c = tuple(int(x * 0.65) for x in hb_c), tuple(int(x * 0.75) for x in pi_c)
     n = len(cells)
     cols = a.cols or max(1, math.ceil(math.sqrt(n)))
     rows = math.ceil(n / cols)
@@ -197,10 +215,10 @@ def assemble(a, cells, W, H, out):
     cap_h = int(fs * 1.4) + int(fs * 1.15) * 3 + fs // 2
     gap = max(6, W // 60)
     title_h = int(fs * 2.2) if a.title else 0
-    G = Image.new("RGB", (cols * W + (cols + 1) * gap, title_h + rows * (H + cap_h) + (rows + 1) * gap), "white")
+    G = Image.new("RGB", (cols * W + (cols + 1) * gap, title_h + rows * (H + cap_h) + (rows + 1) * gap), bg)
     d = ImageDraw.Draw(G)
     if a.title:
-        d.text((gap, gap), a.title, font=font(int(fs * 1.3), True), fill=(20, 20, 20))
+        d.text((gap, gap), a.title, font=font(int(fs * 1.3), True), fill=fg)
     vlabel = a.value_label or a.value_tag
     for k, c in enumerate(cells):
         r, q = divmod(k, cols)
@@ -211,25 +229,25 @@ def assemble(a, cells, W, H, out):
         else:
             d.rectangle((x, y, x + W, y + H), outline=(200, 0, 0), width=3)
             d.text((x + 10, y + 10), "render failed", font=f_n, fill=(200, 0, 0))
-        d.rectangle((x, y, x + W - 1, y + H - 1), outline=(220, 220, 220), width=2)
+        d.rectangle((x, y, x + W - 1, y + H - 1), outline=frame, width=2)
         # rank badge
         d.rounded_rectangle((x + 8, y + 8, x + 8 + int(fs * 2.2), y + 8 + int(fs * 1.4)), radius=6,
-                            fill=(255, 255, 255), outline=(180, 180, 180))
-        d.text((x + 8 + fs // 3, y + 8 + fs // 8), f"#{k + 1}", font=f_n, fill=(60, 60, 60))
+                            fill=bg, outline=frame)
+        d.text((x + 8 + fs // 3, y + 8 + fs // 8), f"#{k + 1}", font=f_n, fill=sub)
         ty = y + H + fs // 3
         line1 = c["name"] + (f"   {vlabel} {fmt_value(c['value'])}" if a.value_tag and c["value"] not in (None, "") else "")
-        d.text((x + 4, ty), fit(d, line1, f_b, W - 8), font=f_b, fill=(20, 20, 20))
+        d.text((x + 4, ty), fit(d, line1, f_b, W - 8), font=f_b, fill=fg)
         ty += int(fs * 1.4)
         lines = []
         hb, pi = c["hb"], c["pi"]
-        lines.append(("H-bond: " + (", ".join(hb) if hb else "none"), (150, 95, 0)))
-        lines.append(("π: " + (", ".join(pi) if pi else "none"), (0, 120, 85)))
+        lines.append(("H-bond: " + (", ".join(hb) if hb else "none"), hb_c))
+        lines.append(("π: " + (", ".join(pi) if pi else "none"), pi_c))
         if a.highlight_diff:
             g = ", ".join(c["gained"]) or "-"
             l = ", ".join(c["lost"]) or "-"
-            lines.append((f"vs parent  gained: {g}   lost: {l}", (120, 120, 120)))
+            lines.append((f"vs parent  gained: {g}   lost: {l}", sub))
         elif c["extra"]:
-            lines.append(("   ".join(f"{k} {fmt_value(v)}" for k, v in c["extra"]), (90, 90, 90)))
+            lines.append(("   ".join(f"{k} {fmt_value(v)}" for k, v in c["extra"]), sub))
         for t, col in lines[:3]:
             d.text((x + 4, ty), fit(d, t, f_s, W - 8), font=f_s, fill=col)
             ty += int(fs * 1.15)
@@ -240,6 +258,9 @@ def assemble(a, cells, W, H, out):
 # ---------------------------------------------------------------- main
 def main():
     a = parse_args()
+    sys.path.insert(0, HERE)
+    import render_pose  # same folder; only used to resolve the style
+    a._pal, a._sty = render_pose.resolve_style(a.style, a.style_file)
     W, H = (int(x) for x in a.cell.lower().split("x"))
     recs = []
     for f in a.ligands:
