@@ -44,3 +44,7 @@ Style presets (clean, paper, slide / dark, maestro, focus):
 
 Detects H-bonds and π-stacking only (no salt bridges, halogen bonds, cation–π, metals). Selectivity
 uses a rigid superposition, so a clash means "this conformation would bump", not "cannot bind".
+
+## License
+
+MIT — see `LICENSE`.
