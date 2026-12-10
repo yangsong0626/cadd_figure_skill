@@ -1,11 +1,11 @@
 ---
 name: cadd-binding-figure
-description: Make 3D ligand–protein binding-site figures with PyMOL for CADD work — single binding modes, new-vs-parent overlays with the changed atoms highlighted and gained/lost interactions, same-view contact sheets of many docked poses or an analog series, and target-vs-off-target selectivity views. Use whenever someone wants a picture of how molecules sit in a pocket, a docking pose image or grid, a design overlay, or a selectivity figure.
+description: Make 3D ligand–protein binding-site figures with PyMOL for CADD work — binding modes, new-vs-parent overlays with changed atoms and gained/lost interactions, same-view grids of docked poses or an analog series, target-vs-off-target selectivity views, and one-slide 2D+3D design cards; reads PDB/SDF and Maestro/Glide files, interactions via PLIP. Use whenever someone wants a picture of how molecules sit in a pocket, a docking pose image or grid, a design overlay or card, or a selectivity figure.
 ---
 
 # CADD 3D binding-site figures
 
-Two scripts in `scripts/` do the work. Use them instead of writing PyMOL code from scratch; only drop to
+Three scripts in `scripts/` do the work. Use them instead of writing PyMOL code from scratch; only drop to
 custom PyMOL when a request is outside the flags, and then start from the `.pse` they save.
 
 | figure | script | key flags |
@@ -14,6 +14,9 @@ custom PyMOL when a request is outside the flags, and then start from the `.pse`
 | **new vs parent** — what changed, what it gained/lost | `render_pose.py` | `--ref parent.sdf --highlight-diff` |
 | **many poses / an analog series, same camera** | `grid_poses.py` | `--ligands x.sdf --value-tag ...` |
 | **selectivity** — target vs off-target pocket | `render_pose.py` | `--offtarget off.pdb` |
+| **design card** — 3D + annotated 2D + data + rationale/feedback/result, one slide per compound | `design_card.py` | `--batch series.sdf --data-tags ...` |
+
+All three take PDB/CIF/SDF/MOL2 and Maestro files (`.mae`, `.maegz`, Glide `*_pv.maegz` via `--pv`).
 
 Each script ray-traces the PNG and then draws residue labels, captions and legends on top, so labels never
 hide behind sticks.
@@ -21,10 +24,13 @@ hide behind sticks.
 ## Setup (once per environment)
 
 ```bash
-pip install pymol-open-source-whl rdkit numpy pillow matplotlib   # add --break-system-packages in the cloud workspace
+pip install pymol-open-source-whl rdkit numpy pillow matplotlib plip openbabel-wheel
+# add --break-system-packages in the cloud workspace
 python3 -c "from pymol import cmd; print(cmd.get_version()[0])"
 ```
-RDKit is only needed for `--highlight-diff`. With Schrödinger/conda PyMOL instead of the wheel:
+RDKit is needed for `--highlight-diff`, Maestro files and design cards; PLIP + OpenBabel for the full
+interaction set (without them the built-in H-bond + π detection is used). If you write your own script that
+imports both, import RDKit **before** PLIP — the other order segfaults (clashing native libraries). With Schrödinger/conda PyMOL instead of the wheel:
 `pymol -cq render_pose.py -- --complex x.pdb -o fig.png`.
 
 Getting structures: the cloud workspace usually cannot reach RCSB. Ask the person to attach files, or work on
@@ -104,6 +110,47 @@ render_pose.py --protein target.pdb --ligand lig.sdf --offtarget offtarget.pdb \
   not "cannot bind"; say that when reporting.
 - Use an off-target structure in a comparable state (same DFG/αC state for kinases, holo if possible).
 
+## Maestro / Glide input
+
+```bash
+render_pose.py --pv glide_pv.maegz --pose 3 -o pose3.png        # receptor = protein entry, poses = the rest
+grid_poses.py  --pv glide_pv.maegz --top 12 -o top12.png         # docking score picked up and sorted automatically
+render_pose.py --protein prepped.mae --ligand ligs.maegz --ref xtal.mae ...
+```
+Read with RDKit's MaeMolSupplier (no Schrödinger needed). Entries are split into protein (mostly amino-acid
+residues) and ligands; every Maestro property becomes an SD tag. When no `--value-tag` is given, the grid
+uses the first of `r_i_docking_score`, `r_i_glide_gscore`, `r_glide_emodel`, FEP ΔG tags, Vina
+`minimizedAffinity`, GNINA `CNNaffinity`/`CNNscore` and sorts best-first. Converted files land in `<out>_mae/`.
+
+## Interactions — `--interactions auto|plip|builtin`
+
+`auto` (default) uses PLIP when installed: H-bonds, salt bridges, halogen bonds, π-stacking, cation–π, water
+bridges, metal coordination and hydrophobic contacts, each with its own dash colour (orange, blue, sky,
+green, vermillion, light blue, brown, grey). Hydrophobic contacts go to the CSV but are drawn/labelled only
+with `--show-hydrophobic`. `builtin` is the PyMOL-only H-bond + π detection (no extra installs).
+The two differ: PLIP's π-stacking also requires a small ring offset, so it reports fewer T-shaped
+contacts; it does find salt bridges the built-in mode misses. Say which backend was used when reporting
+(the run prints it). In diff mode the legend also lists residues within 4 Å of the new atoms
+("solvent-exposed" when none), and those residues get magenta labels.
+
+## 5. Design cards — `design_card.py`
+
+One 16:9 slide per compound — a MolBook row: name + data chips on top, the 3D binding mode left, the 2D
+structure right with contact atoms coloured by interaction type and labelled with the residue (and changed
+atoms vs the parent in magenta, depiction aligned to the parent so a series reads consistently), the
+interaction list, then Design rationale / Med chem feedback / Result, and the SMILES at the bottom.
+
+```bash
+design_card.py --protein rec.pdb --ligand cmpd12.sdf --ref parent.sdf --highlight-diff \
+    --name "cmpd-12" --data "IC50=35 nM" --data "LE=0.38" --rationale "..." --feedback "..." --result "..." -o card.png
+design_card.py --protein rec.pdb --batch series.sdf --ref parent.sdf --highlight-diff \
+    --data-tags "IC50_nM:IC50 (nM)" LE --project "JAK1 · C-4 series" --style dark -o cards/series.png
+```
+Batch reads text from SD tags (`rationale`, `feedback`, `result` by default; change with `--rationale-tag`
+etc.) and writes one PNG per record plus a combined `series.pdf`. `--style` styles the whole card;
+`--render-args` passes 3D flags through. ~20 s per card. Long text is cut with "…" — keep each block to a
+couple of sentences. If the person wants these in a deck, the PNGs drop straight onto slides.
+
 ## Styles — `--style` / `--style-file`
 
 Both scripts take `--style <preset>` (`render_pose.py --list-styles` prints them):
@@ -137,19 +184,20 @@ when they describe their own colours, write a style file so later figures match.
 2. Draft small (`--width 1200 --height 900` or `--no-ray`; grids with `--no-ray`). **Open the PNG and look**:
    ligand fully visible, H-bond partners on screen, labels next to the right residues, legend not covering
    anything important. Fix the angle with `--turn` (20–40° steps) or `--zoom-buffer`.
-3. Sanity-check the CSVs before stating results. H-bonds: PyMOL donor/acceptor typing + angle check,
-   3.5 Å; π: planar ring centroids (parallel ≤ 5.5 Å & ≤ 30°, T-shaped ≤ 6.0 Å & ≥ 60°), closest one per
-   residue. Protonation, tautomers and missing hydrogens change what is found — flag unprepared inputs.
+3. Sanity-check the CSVs before stating results. PLIP decides charges and protonation itself; the built-in
+   mode uses PyMOL donor/acceptor typing + angle check (3.5 Å) and planar ring centroids (parallel ≤ 5.5 Å
+   & ≤ 30°, T-shaped ≤ 6.0 Å & ≥ 60°). Protonation, tautomers and missing hydrogens change what is found —
+   flag unprepared inputs.
 4. Final render, deliver the PNG (+ PSE / CSV / HTML when useful), and give the findings as a short list
    (gained/lost, differing residues, clashes).
 
 For a series of separate figures: render the reference first, then pass its `_view.txt` with `--view`.
 
-## Not covered (annotate by hand or use PLIP)
+## Not covered yet
 
-Salt bridges, halogen bonds, cation–π, metal coordination and hydrophobic contacts are not detected.
-Growth vectors / empty-pocket maps, property-coloured surfaces and 2D interaction diagrams are other
-figure types — not in this skill yet.
+Growth vectors / empty-pocket maps, property-coloured surfaces, ternary-complex-specific views (Lys
+accessibility, PPI interface) and animations are other figure types — not in this skill yet.
+Without PLIP installed, salt bridges, halogen bonds, cation–π, metals and hydrophobics are not detected.
 
 ## Default look (`clean`)
 

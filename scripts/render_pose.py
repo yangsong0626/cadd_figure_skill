@@ -39,7 +39,16 @@ import os
 import sys
 
 import numpy as np
+
+# RDKit must be loaded before PLIP/OpenBabel: importing it after `plip` segfaults (clashing native libs)
+try:
+    from rdkit import Chem as _Chem  # noqa: F401
+    from rdkit.Chem import rdFMCS as _rdFMCS  # noqa: F401
+except ImportError:
+    pass
 from pymol import cmd
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------- palette
 # Okabe-Ito based, readable on white and for colour-blind readers
@@ -58,6 +67,12 @@ PALETTE = {
     "off_cartoon": "0xD9C9EA",
     "off_c": "0x7E57C2",      # off-target carbons (purple)
     "clash": "0xD32F2F",
+    "salt": "0x0072B2",       # salt bridges (blue)
+    "halogen": "0x56B4E9",    # halogen bonds (sky)
+    "cationpi": "0xD55E00",   # cation-pi (vermillion)
+    "metal": "0x6D4C41",      # metal coordination (brown)
+    "hydrophobic": "0xB8B8B8",
+    "water": "0x4FA3E0",      # water bridges
 }
 
 
@@ -103,6 +118,8 @@ STYLE_PRESETS = {
         "hbond": "0xFFD166", "pi": "0x06D6A0", "label": "0xF2F2F2", "surface": "0x3A404A",
         "parent_c": "0x7A808A", "lost": "0x808080", "hl": "0xFF4FA3",
         "off_cartoon": "0x5B4B73", "off_c": "0xB39DDB", "clash": "0xFF5252",
+        "salt": "0x5DADE2", "halogen": "0x9AD1F5", "cationpi": "0xFF8C42", "metal": "0xC49A6C",
+        "hydrophobic": "0x6B6F76", "water": "0x7FC8F8",
     }),
     "maestro": ("Maestro-like: green ligand, grey ribbon, yellow H-bonds, cyan pi", {
         "cartoon_transparency": 0.3, "cartoon": "0xDCDCDC", "res_c": "0x9A9A9A",
@@ -169,8 +186,9 @@ def parse_args(argv=None):
     src.add_argument("--complex", help="single file with protein + ligand (pdb/cif)")
     src.add_argument("--ligand-sel", help='PyMOL selection for the ligand in --complex, e.g. "resn ERL and chain A". '
                                           "Default: largest non-polymer, non-solvent, non-ion residue")
-    src.add_argument("--protein", help="protein file (pdb/cif/pdbqt)")
-    src.add_argument("--ligand", help="ligand file (sdf/mol2/pdb/pdbqt); multi-pose sdf allowed")
+    src.add_argument("--pv", help="Glide pose viewer / any Maestro file with receptor + poses (.mae/.maegz)")
+    src.add_argument("--protein", help="protein file (pdb/cif/pdbqt/mae)")
+    src.add_argument("--ligand", help="ligand file (sdf/mol2/pdb/pdbqt/mae/maegz); multi-pose files allowed")
     src.add_argument("--pose", type=int, default=1, help="1-based pose/state in a multi-pose ligand file")
     src.add_argument("--ref", help="reference ligand to overlay (same frame as protein)")
     src.add_argument("--ref-pose", type=int, default=1)
@@ -187,6 +205,10 @@ def parse_args(argv=None):
     look.add_argument("--dpi", type=int, default=300)
     look.add_argument("--pocket-cutoff", type=float, default=4.5, help="residues within this many Å of the ligand")
     look.add_argument("--hbond-cutoff", type=float, default=3.5)
+    look.add_argument("--interactions", choices=["auto", "plip", "builtin"], default="auto",
+                      help="auto = PLIP when installed (H-bond, salt bridge, halogen, pi, cation-pi, water bridge, "
+                           "metal, hydrophobic), otherwise the built-in H-bond + pi detection")
+    look.add_argument("--show-hydrophobic", action="store_true", help="draw/label PLIP hydrophobic contacts too")
     look.add_argument("--labels", choices=["contacts", "all", "none"], default="contacts")
     look.add_argument("--label-size", type=int, help="label size (viewport px, scales with output; default from the style)")
     look.add_argument("--surface", action="store_true", help="transparent pocket surface")
@@ -216,6 +238,33 @@ def parse_args(argv=None):
 
 def has(name):
     return name in cmd.get_names("all") and cmd.count_atoms(name) > 0
+
+
+# ---------------------------------------------------------------- maestro
+def resolve_mae_inputs(a):
+    """turn any .mae/.maegz argument into pdb/sdf files the loaders understand"""
+    import mae_io
+    if not any(mae_io.is_mae(x) for x in (a.pv, a.complex, a.protein, a.ligand, a.ref, a.offtarget)):
+        return
+    work = os.path.splitext(a.out)[0] + "_mae"
+    for attr in ("pv", "complex"):
+        path = getattr(a, attr)
+        if path and mae_io.is_mae(path):
+            r = mae_io.split_mae(path, work)
+            if not (r["protein"] and r["ligands"]):
+                sys.exit(f"{path}: need a protein entry and at least one ligand entry")
+            a.protein, a.ligand, a.complex = r["protein"], r["ligands"], None
+            print(f"[mae] {path}: receptor + {r['n_ligands']} ligand entr{'y' if r['n_ligands'] == 1 else 'ies'}")
+    if a.pv and not mae_io.is_mae(a.pv):
+        sys.exit("--pv expects a .mae/.maegz file")
+    if a.protein and mae_io.is_mae(a.protein):
+        a.protein = mae_io.to_pdb(a.protein, work)
+    if a.offtarget and mae_io.is_mae(a.offtarget):
+        a.offtarget = mae_io.to_pdb(a.offtarget, work)
+    for attr in ("ligand", "ref"):
+        path = getattr(a, attr)
+        if path and mae_io.is_mae(path):
+            setattr(a, attr, mae_io.to_sdf(path, work))
 
 
 # ---------------------------------------------------------------- loading
@@ -330,7 +379,132 @@ def protein_rings(sel):
     return out
 
 
+def contact_color(t):
+    t = t.lower()
+    for key, pal in (("h-bond", "hbond"), ("pi-stack", "pi"), ("salt", "salt"), ("halogen", "halogen"),
+                     ("cation", "cationpi"), ("metal", "metal"), ("hydrophobic", "hydrophobic"), ("water", "water")):
+        if t.startswith(key):
+            return PALETTE[pal]
+    return PALETTE["hbond"]
+
+
+def contact_kind(c):
+    return c["type"].split(" (")[0]
+
+
+def visible(c, a):
+    return c["type"] != "hydrophobic" or getattr(a, "show_hydrophobic", False)
+
+
+_BACKEND = {}
+
+
 def find_contacts(a, lig="lig", pocket="pocket"):
+    mode = a.interactions
+    if mode in ("auto", "plip"):
+        try:
+            import plip  # noqa: F401
+            import openbabel  # noqa: F401
+            ok = True
+        except Exception:
+            ok = False
+        if not ok and mode == "plip":
+            sys.exit("--interactions plip needs: pip install plip openbabel-wheel")
+        if ok:
+            try:
+                out = plip_contacts(a, lig, pocket)
+                _BACKEND["used"] = "plip"
+                return out
+            except Exception as e:  # never lose the figure because of PLIP
+                if mode == "plip":
+                    raise
+                print(f"[plip failed: {e}] falling back to built-in detection")
+    _BACKEND["used"] = "builtin"
+    return builtin_contacts(a, lig, pocket)
+
+
+class _Nearest:
+    """nearest atom of an object to a point -> (name, index, chain, resi, resn)"""
+    def __init__(self, sel):
+        m = cmd.get_model(sel)
+        self.atoms = m.atom
+        self.xyz = np.array([at.coord for at in m.atom], float) if m.atom else np.zeros((0, 3))
+
+    def __call__(self, p):
+        if not len(self.xyz):
+            return None
+        k = int(np.argmin(np.linalg.norm(self.xyz - np.asarray(p, float), axis=1)))
+        at = self.atoms[k]
+        return dict(name=at.name, index=at.index, chain=at.chain, resi=at.resi, resn=at.resn)
+
+
+def plip_contacts(a, lig="lig", pocket="pocket"):
+    import contextlib
+    import io
+    import tempfile
+    from plip.structure.preparation import PDBComplex
+    tmp = tempfile.mkdtemp(prefix="plip_")
+    cmd.create("_plip_lig", lig)
+    cmd.alter("_plip_lig", "type='HETATM'; resn='LIG'; chain='Z'; resi='999'; segi=''")
+    sel = "prot or _plip_lig" + (" or (solv and resn HOH+WAT)" if has("solv") else "")
+    cmd.set("pdb_conect_all", 1)
+    path = os.path.join(tmp, "complex.pdb")
+    cmd.save(path, sel)
+    cmd.delete("_plip_lig")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        mol = PDBComplex()
+        mol.output_path = tmp
+        mol.load_pdb(path)
+        mol.analyze()
+    keys = [k for k in mol.interaction_sets if k.startswith("LIG:Z:999")]
+    if not keys:
+        raise RuntimeError("PLIP found no ligand site")
+    S = mol.interaction_sets[keys[0]]
+    near_l, near_p = _Nearest(lig), _Nearest("prot")
+    out = []
+
+    def add(kind, res, c_lig, c_prot, dist, cw=None):
+        c_lig, c_prot = [float(x) for x in c_lig], [float(x) for x in c_prot]
+        la, pa = near_l(c_lig), near_p(c_prot)
+        ring_like = kind.startswith(("pi-stack", "cation", "salt"))
+        d = dict(type=kind, chain=str(res.reschain), resi=str(res.resnr), resn=str(res.restype),
+                 res_atom=("group" if ring_like else (pa["name"] if pa else "?")),
+                 lig_atom=("group" if ring_like else (la["name"] if la else "?")),
+                 dist=round(float(dist), 2), c1=c_lig, c2=c_prot, lig_index=la["index"] if la else None)
+        if cw is not None:
+            d["cw"] = [float(x) for x in cw]
+        out.append(d)
+
+    for h in S.hbonds_ldon:
+        add("H-bond", h, h.d.coords, h.a.coords, h.distance_ad)
+    for h in S.hbonds_pdon:
+        add("H-bond", h, h.a.coords, h.d.coords, h.distance_ad)
+    for x in S.saltbridge_lneg:
+        add("salt bridge", x, x.negative.center, x.positive.center, x.distance)
+    for x in S.saltbridge_pneg:
+        add("salt bridge", x, x.positive.center, x.negative.center, x.distance)
+    for x in S.halogen_bonds:
+        add("halogen bond", x, x.don.x.coords, x.acc.o.coords, x.distance)
+    for x in S.pistacking:
+        add("pi-stack (parallel)" if x.type == "P" else "pi-stack (T-shaped)", x,
+            x.ligandring.center, x.proteinring.center, x.distance)
+    for x in S.pication_laro:
+        add("cation-pi", x, x.ring.center, x.charge.center, x.distance)
+    for x in S.pication_paro:
+        add("cation-pi", x, x.charge.center, x.ring.center, x.distance)
+    for x in S.water_bridges:
+        lig_atom, prot_atom = (x.a, x.d) if x.protisdon else (x.d, x.a)
+        add("water bridge", x, lig_atom.coords, prot_atom.coords,
+            x.distance_aw if x.protisdon else x.distance_dw, cw=x.water.coords)
+    for x in S.metal_complexes:
+        add("metal", x, x.target.atom.coords, x.metal.coords, x.distance)
+    for x in S.hydrophobic_contacts:
+        add("hydrophobic", x, x.ligatom.coords, x.bsatom.coords, x.distance)
+    return out
+
+
+def builtin_contacts(a, lig="lig", pocket="pocket"):
     contacts = []
     # H-bonds: PyMOL donor/acceptor typing + angle check (mode=1)
     pairs = cmd.find_pairs(f"{lig} and (donor or acceptor)", f"{pocket} and (donor or acceptor)",
@@ -431,8 +605,10 @@ def compute_diff():
 
 
 def contact_key(c):
-    kind = "H-bond" if c["type"] == "H-bond" else "pi"
-    return (kind, c["chain"], c["resi"], c["res_atom"] if kind == "H-bond" else "ring")
+    kind = contact_kind(c)
+    kind = "pi-stack" if kind.startswith("pi-stack") else kind
+    atom_level = kind in ("H-bond", "halogen bond", "water bridge", "metal")
+    return (kind, c["chain"], c["resi"], c["res_atom"] if atom_level else "group")
 
 
 def compare_contacts(new_c, par_c):
@@ -476,7 +652,7 @@ def style_diff(a, diff, cmp_rows):
         if status != "lost":
             continue
         name = f"lost_{k}"
-        if c["type"] == "H-bond":
+        if "a1" in c:
             cmd.distance(name, c["a1"], c["a2"])
         else:
             cmd.pseudoatom(f"lp_a{k}", pos=c["c1"])
@@ -706,7 +882,7 @@ def style(a, contacts):
                 cmd.set("cartoon_color", col[0], f"prot and chain '{ch}'")
     if a.surface:
         # with a surface, only the residues that make contacts get sticks
-        keys = {(c["chain"], c["resi"]) for c in contacts}
+        keys = {(c["chain"], c["resi"]) for c in contacts if visible(c, a)}
         if keys:
             cmd.select("contact_res", " or ".join(f"(pocket and chain '{ch}' and resi {r})" for ch, r in keys))
             cmd.show("sticks", "contact_res and not name N+C+O and not hydro")
@@ -746,24 +922,38 @@ def style(a, contacts):
 
     # interactions
     for k, c in enumerate(contacts):
-        if c["type"] == "H-bond":
-            name = f"hb_{k}"
+        if not visible(c, a):
+            continue
+        col = contact_color(c["type"])
+        name = f"ix_{k}"
+        if "a1" in c:
             cmd.distance(name, c["a1"], c["a2"])
-            cmd.color(PALETTE["hbond"], name)
-            cmd.hide("labels", name)
+        elif "cw" in c:   # water bridge: ligand - water - protein
+            cmd.pseudoatom(f"w_{k}", pos=c["cw"], elem="O")
+            cmd.pseudoatom(f"pa_{k}", pos=c["c1"])
+            cmd.pseudoatom(f"pb_{k}", pos=c["c2"])
+            cmd.hide("everything", f"pa_{k} or pb_{k}")
+            cmd.show("spheres", f"w_{k}")
+            cmd.set("sphere_scale", 0.22, f"w_{k}")
+            cmd.color("0xE8212F", f"w_{k}")
+            cmd.distance(name, f"pa_{k}", f"w_{k}")
+            cmd.distance(name + "b", f"w_{k}", f"pb_{k}")
+            cmd.color(col, name + "b")
+            cmd.hide("labels", name + "b")
         else:
-            p1, p2 = f"pi_a{k}", f"pi_b{k}"
-            cmd.pseudoatom(p1, pos=c["c1"])
-            cmd.pseudoatom(p2, pos=c["c2"])
-            cmd.distance(f"pi_{k}", p1, p2)
-            cmd.color(PALETTE["pi"], f"pi_{k}")
-            cmd.hide("labels", f"pi_{k}")
-            cmd.hide("everything", f"{p1} or {p2}")
-            cmd.show("dashes", f"pi_{k}")
+            cmd.pseudoatom(f"pa_{k}", pos=c["c1"])
+            cmd.pseudoatom(f"pb_{k}", pos=c["c2"])
+            cmd.hide("everything", f"pa_{k} or pb_{k}")
+            cmd.distance(name, f"pa_{k}", f"pb_{k}")
+        cmd.color(col, name)
+        cmd.hide("labels", name)
+        cmd.show("dashes", name)
+        if c["type"] == "hydrophobic":
+            cmd.set("dash_radius", STYLE["dash_radius"] * 0.6, name)
 
     # backbone atoms that take part in an H-bond must be visible
     for c in contacts:
-        if c["type"] == "H-bond" and c["res_atom"] in ("N", "O", "OXT", "H"):
+        if c["type"] in ("H-bond", "water bridge", "metal") and c["res_atom"] in ("N", "O", "OXT", "H"):
             cmd.show("sticks", f"pocket and chain '{c['chain']}' and resi {c['resi']} and name N+CA+C+O")
             cmd.show("sticks", f"pocket and chain '{c['chain']}' and resi {c['resi']} and name H and neighbor name N")
 
@@ -773,7 +963,7 @@ def label_anchors(a, contacts):
     if a.labels == "none":
         return []
     if a.labels == "contacts":
-        keys = {(c["chain"], c["resi"]) for c in contacts}
+        keys = {(c["chain"], c["resi"]) for c in contacts if visible(c, a)}
     else:
         keys = set()
         cmd.iterate("pocket and name CA", "keys.add((chain, resi))", space={"keys": keys})
@@ -938,7 +1128,7 @@ l.setStyle({not: {elem: "H"}}, {stick: {radius: 0.25, colorscheme: {prop: "elem"
 if (ref) { const r = v.addModel(ref, "sdf"); r.setStyle({not: {elem: "H"}}, {stick: {radius: 0.14, opacity: 0.8, colorscheme: {prop: "elem", map: {C: "%(refc)s", N: "#3050F8", O: "#E8212F"}}}}); }
 for (const c of contacts) {
   v.addCylinder({start: c.p1, end: c.p2, radius: 0.06, dashed: true, fromCap: 1, toCap: 1,
-                 color: c.type === "H-bond" ? "#E69F00" : "#009E73"});
+                 color: c.color});
 }
 const labelled = new Set();
 for (const c of contacts) {
@@ -960,14 +1150,16 @@ def write_html(a, contacts, path):
     cmd.iterate("pocket and name CA", "pocket.add(int(resv))", space={"pocket": pocket})
     js_contacts, rows = [], []
     for c in contacts:
-        if c["type"] == "H-bond":
+        if not visible(c, a):
+            continue
+        if "a1" in c:
             p1, p2 = atom_xyz(c["a1"]), atom_xyz(c["a2"])
         else:
             p1, p2 = c["c1"], c["c2"]
         lab = f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}'
         tip = tip_atom(f"pocket and chain '{c['chain']}' and resi {c['resi']}")
         lp = atom_xyz(f"pocket and chain '{c['chain']}' and resi {c['resi']} and name {tip}")
-        js_contacts.append(dict(type=c["type"], p1=dict(zip("xyz", p1)), p2=dict(zip("xyz", p2)),
+        js_contacts.append(dict(type=c["type"], color="#" + contact_color(c["type"])[2:], p1=dict(zip("xyz", p1)), p2=dict(zip("xyz", p2)),
                                 chain=c["chain"], resi=c["resi"], label=lab, lp=dict(zip("xyz", lp))))
         rows.append(f'<tr><td>{c["type"]}</td><td>{c["resn"]}{c["resi"]} {c["chain"]}</td>'
                     f'<td>{c["lig_atom"]} – {c["res_atom"]}</td><td>{c["dist"]}</td></tr>')
@@ -996,6 +1188,7 @@ def main(argv=None):
         v = getattr(a, k)
         if v.startswith("#"):
             setattr(a, k, "0x" + v[1:])
+    resolve_mae_inputs(a)
     if a.highlight_diff and not a.ref:
         sys.exit("--highlight-diff needs --ref (the parent compound, in the same frame)")
     load_inputs(a)
@@ -1008,7 +1201,16 @@ def main(argv=None):
         diff = compute_diff()
         cmd.select("pocket_ref", f"prot and byres (prot within {a.pocket_cutoff} of ref)")
         par_contacts = find_contacts(a, lig="ref", pocket="pocket_ref")
-        cmp_rows = compare_contacts(contacts, par_contacts)
+        cmp_rows = compare_contacts([c for c in contacts if visible(c, a)],
+                                    [c for c in par_contacts if visible(c, a)])
+        if diff["changed"]:
+            hv = "lig and not hydro and index " + "+".join(map(str, diff["changed"]))
+            near = []
+            cmd.iterate(f"byres (prot and not hydro within 4.0 of ({hv})) and name CA",
+                        "near.append((chain, resi, resn))", space={"near": near})
+            near = sorted(set(near), key=lambda r: int("".join(ch for ch in r[1] if ch.isdigit()) or 0))
+            diff["near"] = [f"{THREE2ONE.get(r[2], r[2])}{r[1]}" for r in near]
+            diff["near_res"] = near
         if not a.no_legend:
             gained = sorted({f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}' for st, c in cmp_rows if st == "gained"})
             lost = sorted({f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}' for st, c in cmp_rows if st == "lost"})
@@ -1018,6 +1220,9 @@ def main(argv=None):
             if diff["removed"]:
                 ch.append("−" + diff["removed_str"])
             legend.append(("changed atoms: " + ("  ".join(ch) if ch else "none (same compound)"), a.hl_color))
+            if diff["changed"]:
+                legend.append(("new atoms within 4 Å of: " + (", ".join(diff["near"]) if diff.get("near")
+                               else "nothing — solvent-exposed"), a.hl_color))
             legend.append(("parent (grey)", PALETTE["parent_c"]))
             if diff["removed"]:
                 legend.append(("atoms only the parent has", a.ref_color))
@@ -1058,6 +1263,15 @@ def main(argv=None):
             txt = f"{THREE2ONE.get(c['resn'], c['resn'])}{c['resi']}" + (f" ({c['chain']})" if multi else "")
             sel = f"{base} and name {tip_atom(base)}"
             anchors.append((txt, np.asarray(cmd.get_coords(sel)[0], float), sel, "0x8A8A8A"))
+    if diff and diff.get("near_res") and a.labels != "none":
+        have = {x[2].split(" and name ")[0] for x in anchors}
+        for chain, resi, resn in diff["near_res"]:
+            base = f"pocket and chain '{chain}' and resi {resi}"
+            if base in have or not cmd.count_atoms(base):
+                continue
+            sel = f"{base} and name {tip_atom(base)}"
+            anchors.append((f"{THREE2ONE.get(resn, resn)}{resi}", np.asarray(cmd.get_coords(sel)[0], float),
+                            sel, a.hl_color))
     if sel_info and a.labels != "none":
         sa = selectivity_anchors(sel_info, contacts)
         taken = {x[2].split(" and name ")[0] for x in sa}
@@ -1080,7 +1294,7 @@ def main(argv=None):
     def on_changed(c):
         if not diff:
             return ""
-        if c["type"] == "H-bond":
+        if c.get("lig_index") is not None and c["type"] == "H-bond" or "ring_index" not in c:
             return "yes" if c.get("lig_index") in changed else "no"
         return "yes" if set(c.get("ring_index", [])) & changed else "no"
     def resnum(c):
@@ -1110,16 +1324,20 @@ def main(argv=None):
     if a.html:
         write_html(a, contacts, stem + ".html")
 
-    n_hb = sum(c["type"] == "H-bond" for c in contacts)
-    n_pi = len(contacts) - n_hb
     n_res = cmd.count_atoms("pocket and name CA")
-    print(f"wrote {a.out}  ({n_res} pocket residues, {n_hb} H-bonds, {n_pi} pi contacts)")
+    counts = {}
+    for c in contacts:
+        counts[contact_kind(c)] = counts.get(contact_kind(c), 0) + 1
+    summary = ", ".join(f"{n} {k}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1])) or "no contacts"
+    print(f"wrote {a.out}  ({n_res} pocket residues; {_BACKEND.get('used', '?')}: {summary})")
     for c in contacts:
         print(f"  {c['type']:<20} {c['resn']}{c['resi']}{(' ' + c['chain']) if c['chain'] else ''}"
               f"  {c['lig_atom']}-{c['res_atom']}  {c['dist']} Å")
     if diff:
         print(f"[diff] common atoms {diff['n_common']}, added {diff['added_str']}, removed {diff['removed_str']}, "
               f"core RMSD {diff['core_rmsd']:.2f} Å")
+        if "near" in diff:
+            print(f"  new atoms within 4 Å of: {', '.join(diff['near']) or 'nothing (solvent-exposed)'}")
         for st, c in cmp_rows:
             if st != "kept":
                 print(f"  {st:<6} {c['type']:<20} {c['resn']}{c['resi']} {c['res_atom']}  {c['dist']} Å")

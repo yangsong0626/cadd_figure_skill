@@ -31,14 +31,16 @@ RENDER = os.path.join(HERE, "render_pose.py")
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--protein", required=True)
-    p.add_argument("--ligands", nargs="+", required=True, help="SDF file(s); every record is one cell")
+    p.add_argument("--pv", help="Glide pose viewer / Maestro file with receptor + poses (.mae/.maegz)")
+    p.add_argument("--protein", help="protein file (pdb/cif/mae)")
+    p.add_argument("--ligands", nargs="+", default=[], help="SDF or Maestro file(s); every record/entry is one cell")
     p.add_argument("-o", "--out", default="grid.png")
     p.add_argument("--name-tag", help="SD tag holding the compound name (default: the record title line)")
     p.add_argument("--value-tag", help="SD tag shown under each cell, e.g. r_i_docking_score, minimizedAffinity, IC50_nM")
     p.add_argument("--value-label", help="how to call the value in the caption (default: the tag name)")
     p.add_argument("--extra-tags", nargs="*", default=[], help="more SD tags to print under each cell")
-    p.add_argument("--sort", choices=["asc", "desc", "none"], default="none", help="sort by --value-tag")
+    p.add_argument("--sort", choices=["asc", "desc", "none"], default="none",
+                   help="sort by --value-tag (auto-picked score tags sort best-first)")
     p.add_argument("--top", type=int, help="keep only the first N cells after sorting")
     p.add_argument("--cols", type=int, default=0, help="columns (default: about square)")
     p.add_argument("--cell", default="900x675", help="cell size in px, WxH")
@@ -154,9 +156,20 @@ def read_csv(path):
         return list(csv.DictReader(f))
 
 
+ABBR = {"pi-stack": "π", "salt bridge": "salt", "halogen bond": "X-bond", "cation-pi": "cat-π",
+        "water bridge": "H2O", "metal": "metal"}
+
+
 def short(rows):
+    """H-bond residues, and every other non-hydrophobic contact as 'F330 π', 'D129 salt', ..."""
     hb = sorted({f"{THREE.get(r['resn'], r['resn'])}{r['resi']}" for r in rows if r["type"] == "H-bond"}, key=_num)
-    pi = sorted({f"{THREE.get(r['resn'], r['resn'])}{r['resi']}" for r in rows if r["type"].startswith("pi")}, key=_num)
+    other = set()
+    for r in rows:
+        kind = r["type"].split(" (")[0]
+        if kind in ("H-bond", "hydrophobic"):
+            continue
+        other.add((f"{THREE.get(r['resn'], r['resn'])}{r['resi']}", ABBR.get(kind, kind)))
+    pi = [f"{res} {k}" for res, k in sorted(other, key=lambda x: (_num(x[0]), x[1]))]
     return hb, pi
 
 
@@ -241,7 +254,7 @@ def assemble(a, cells, W, H, out):
         lines = []
         hb, pi = c["hb"], c["pi"]
         lines.append(("H-bond: " + (", ".join(hb) if hb else "none"), hb_c))
-        lines.append(("π: " + (", ".join(pi) if pi else "none"), pi_c))
+        lines.append(("other: " + (", ".join(pi) if pi else "none"), pi_c))
         if a.highlight_diff:
             g = ", ".join(c["gained"]) or "-"
             l = ", ".join(c["lost"]) or "-"
@@ -261,12 +274,37 @@ def main():
     sys.path.insert(0, HERE)
     import render_pose  # same folder; only used to resolve the style
     a._pal, a._sty = render_pose.resolve_style(a.style, a.style_file)
+    import mae_io
+    stem0 = os.path.splitext(a.out)[0]
+    work = stem0 + "_mae"
+    if a.pv:
+        r = mae_io.split_mae(a.pv, work)
+        if not (r["protein"] and r["ligands"]):
+            sys.exit(f"{a.pv}: need a receptor entry and ligand entries")
+        a.protein = a.protein or r["protein"]
+        a.ligands = [r["ligands"]] + a.ligands
+    if not a.protein or not a.ligands:
+        sys.exit("give --pv, or --protein and --ligands")
+    if mae_io.is_mae(a.protein):
+        a.protein = mae_io.to_pdb(a.protein, work)
+    a.ligands = [mae_io.to_sdf(f, work) if mae_io.is_mae(f) else f for f in a.ligands]
+    if a.ref and mae_io.is_mae(a.ref):
+        a.ref = mae_io.to_sdf(a.ref, work)
     W, H = (int(x) for x in a.cell.lower().split("x"))
     recs = []
     for f in a.ligands:
         recs += read_sdf_records(f)
     if not recs:
         sys.exit("no SDF records found")
+    if not a.value_tag:
+        tags = set().union(*(r["tags"].keys() for r in recs))
+        pick = mae_io.pick_score_tag(tags)
+        if pick:
+            a.value_tag = pick[0]
+            a.value_label = a.value_label or pick[1]
+            if a.sort == "none":
+                a.sort = pick[2]
+            print(f"[auto] showing {a.value_tag} ({a.value_label}), sorted {a.sort}")
     for i, r in enumerate(recs):
         r["name"] = (r["tags"].get(a.name_tag) if a.name_tag else r["title"]) or f"pose-{i + 1}"
         r["value"] = r["tags"].get(a.value_tag) if a.value_tag else None
@@ -323,13 +361,16 @@ def main():
     cols, rows = assemble(a, cells, W, H, a.out)
     with open(stem + "_summary.csv", "w", newline="") as f:
         w = csv.writer(f)
-        head = ["rank", "name"] + ([a.value_tag] if a.value_tag else []) + ["hbond_residues", "pi_residues"]
+        head = ["rank", "name"] + ([a.value_tag] if a.value_tag else []) + ["hbond_residues", "other_contacts"]
         if a.highlight_diff:
             head += ["gained_vs_parent", "lost_vs_parent"]
         head += a.extra_tags + ["cell_png"]
         w.writerow(head)
         for k, (c, r) in enumerate(zip(cells, recs)):
-            row = [k + 1, c["name"]] + ([c["value"]] if a.value_tag else []) + [" ".join(c["hb"]), " ".join(c["pi"])]
+            v = c["value"]
+            if as_float(v) is not None and "." in str(v):
+                v = f"{as_float(v):.4g}"
+            row = [k + 1, c["name"]] + ([v] if a.value_tag else []) + [" ".join(c["hb"]), "; ".join(c["pi"])]
             if a.highlight_diff:
                 row += [" ".join(c["gained"]), " ".join(c["lost"])]
             row += [r["tags"].get(t, "") for t in a.extra_tags] + [c["png"] or ""]
