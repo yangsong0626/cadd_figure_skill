@@ -72,7 +72,8 @@ Look/camera flags:
 - `--lig-color "#F4A261"`, `--ref-color`, `--hl-color`
 - `--turn y:30,x:-15` rotate after the automatic orient; `--zoom-buffer 8` shows more pocket (default 5 Å)
 - `--view fig_view.txt` reuse an exact camera (every run writes one)
-- `--outline` black outlines (~3× slower), `--transparent` background, `--html` interactive 3Dmol.js page
+- `--outline` black outlines (~3× slower), `--transparent` background
+- `--html` interactive page (see below), `--movie rock|spin` rotating GIF/MP4 (see below)
 - `--width/--height/--dpi` default 2000×1500 @300; `--no-ray` fast draft
 
 ## 2. New vs parent — `--highlight-diff`
@@ -125,6 +126,29 @@ render_pose.py --protein target.pdb --ligand lig.sdf --offtarget offtarget.pdb \
   not "cannot bind"; say that when reporting.
 - Use an off-target structure in a comparable state (same DFG/αC state for kinases, holo if possible).
 - Contact residues are never faded; the off-target cartoon is hidden unless `--offtarget-cartoon`.
+
+## Rotating GIF / MP4 — `--movie rock|spin`
+
+```bash
+render_pose.py --complex 3EYG.pdb --movie rock -o jak1.png                 # ±30° rock, 48 frames, GIF + MP4
+render_pose.py ... --movie spin --movie-frames 72 --movie-size 960x720     # full turn
+```
+Starts from the final still view (smart camera, clip). Every frame is re-clipped in front of the ligand;
+labels are re-placed each frame but kept close to where they were (no jumping); caption/legend stay.
+Frames ray-trace in parallel (`--jobs`, default = cores). Rock (48 frames, 960×720) ≈ 1 min on 2 cores,
+spin (72) ≈ 2–3 min; `--no-ray` for a draft. `--movie-format gif|mp4|gif,mp4`, `--movie-fps`,
+`--movie-angle`, `--gif-width` (default 720, keeps GIFs ~2–5 MB; MP4 is ~10× smaller — prefer it for
+slides). Rock reads better in talks; spin views edge-on get crowded.
+
+## Interactive page — `--html`
+
+`render_pose.py ... --html` writes `<out>.html` (3Dmol.js from cdnjs, data embedded, ~0.5–1 MB): opens in
+the same orientation as the PNG with the same front clip, and has toggles for clip, cartoon, pocket,
+surface, labels, parent/reference, off-target, each interaction type (hydrophobic off by default), dark
+mode, reset view and Save PNG; a side table lists the contacts (click a row to center on it), the diff
+note, and the target/off-target residue table. `grid_poses.py ... --html` writes ONE page for all cells
+with a pose switcher (dropdown, ‹ ›, arrow keys) showing name + score. Good for sending to med chem:
+they can turn it themselves. Publish it as an artifact or send the file.
 
 ## Maestro / Glide input
 
@@ -217,8 +241,8 @@ For a series of separate figures: render the reference first, then pass its `_vi
 
 ## Not covered yet
 
-Growth vectors / empty-pocket maps, property-coloured surfaces, ternary-complex-specific views (Lys
-accessibility, PPI interface) and animations are other figure types — not in this skill yet.
+Growth vectors / empty-pocket maps, property-coloured surfaces and ternary-complex-specific views (Lys
+accessibility, PPI interface) are other figure types — not in this skill yet.
 Without PLIP installed, salt bridges, halogen bonds, cation–π, metals and hydrophobics are not detected.
 
 ## Default look (`clean`)

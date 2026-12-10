@@ -265,9 +265,21 @@ def parse_args(argv=None):
     look.add_argument("--no-smart-view", action="store_true",
                       help="use PyMOL orient as is (default: search turns for the least occluded view)")
     look.add_argument("--zoom-buffer", type=float, default=5.0, help="Å of space around the ligand; raise to show more pocket")
-    look.add_argument("--html", action="store_true", help="also write an interactive 3Dmol.js html")
+    look.add_argument("--html", action="store_true", help="also write an interactive 3Dmol.js page")
+    look.add_argument("--html-json", help=argparse.SUPPRESS)      # used by grid_poses.py
+    look.add_argument("--pose-name", help=argparse.SUPPRESS)
+    look.add_argument("--pose-value", help=argparse.SUPPRESS)
     look.add_argument("--outline", action="store_true", help="black outlines (cartoon style, ~3x slower ray tracing)")
     look.add_argument("--no-ray", action="store_true", help="skip ray tracing (fast draft)")
+    mv = p.add_argument_group("movie")
+    mv.add_argument("--movie", choices=["rock", "spin"], help="also write a rotating GIF/MP4 of the final view")
+    mv.add_argument("--movie-angle", type=float, default=30, help="rock amplitude in degrees")
+    mv.add_argument("--movie-frames", type=int, help="frames (default 48 rock, 72 spin)")
+    mv.add_argument("--movie-fps", type=int, default=20)
+    mv.add_argument("--movie-size", default="960x720")
+    mv.add_argument("--movie-format", default="gif,mp4", help="gif, mp4 or both")
+    mv.add_argument("--gif-width", type=int, default=720, help="GIF is scaled to this width (keeps files small)")
+    mv.add_argument("--jobs", type=int, default=max(1, min(4, os.cpu_count() or 1)), help="parallel frame renderers")
     look.add_argument("--caption", action="append", default=[], help="caption line, top-left (repeatable)")
     look.add_argument("--no-legend", action="store_true", help="no automatic legend in diff/selectivity mode")
     look.add_argument("--hl-color")
@@ -1117,7 +1129,9 @@ def project(points, view, width, height):
     return np.c_[(sx + 1) / 2 * width, (1 - sy) / 2 * height]
 
 
-def draw_labels(png, anchors, view, label_size, avoid_xyz, reserve_top=0, reserve_bottom=0):
+def draw_labels(png, anchors, view, label_size, avoid_xyz, reserve_top=0, reserve_bottom=0, offsets=None,
+                prefer=None):
+    """place residue labels; returns per-label (dx, dy) offsets (relative to W) so later frames can reuse them"""
     from PIL import Image, ImageDraw, ImageFont
     img = Image.open(png).convert("RGBA")
     W, H = img.size
@@ -1137,11 +1151,16 @@ def draw_labels(png, anchors, view, label_size, avoid_xyz, reserve_top=0, reserv
     placed = []
     r = fs * 1.2
     halo = max(2, fs // 8)
-    for (txt, _, _, col), (ax, ay) in zip(anchors, pts):
+    chosen = []
+    for li, ((txt, _, _, col), (ax, ay)) in enumerate(zip(anchors, pts)):
         l, t, rr, b = draw.textbbox((0, 0), txt, font=font)
         tw, th = rr - l, b - t
         best, best_cost = None, 1e18
-        for k in range(16):
+        if offsets is not None:
+            dx, dy = offsets[li][0] * W, offsets[li][1] * W
+            cx, cy = ax + dx, ay + dy
+            best = (cx, cy, (cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2))
+        for k in (range(16) if offsets is None else ()):
             ang = 2 * math.pi * k / 16
             for rad in (r, 1.8 * r, 2.6 * r, 3.6 * r):
                 cx, cy = ax + rad * math.cos(ang), ay + rad * math.sin(ang)
@@ -1153,16 +1172,21 @@ def draw_labels(png, anchors, view, label_size, avoid_xyz, reserve_top=0, reserv
                 over = sum(max(0, min(box[2], q[2]) - max(box[0], q[0])) *
                            max(0, min(box[3], q[3]) - max(box[1], q[1])) for q in placed)
                 cost = inside * 400 + over * 2 + rad
+                if prefer is not None:      # movie frames: stay close to where the label was last frame
+                    px, py = ax + prefer[li][0] * W, ay + prefer[li][1] * W
+                    cost += 1.5 * math.hypot(cx - px, cy - py)
                 if cost < best_cost:
                     best, best_cost = (cx, cy, box), cost
         if best is None:
             best = (ax, ay, (ax - tw / 2, ay - th / 2, ax + tw / 2, ay + th / 2))
         cx, cy, box = best
         placed.append(box)
+        chosen.append(((cx - ax) / W, (cy - ay) / W))
         draw.line([(ax, ay), (cx, cy)], fill=hex_rgb(STYLE["leader"]) + (200,), width=max(1, fs // 14))
         draw.text((cx - tw / 2 - l, cy - th / 2 - t), txt, font=font, fill=hex_rgb(col) + (255,),
                   stroke_width=halo, stroke_fill=hex_rgb(STYLE["halo"]) + (255,))
     img.save(png, dpi=img.info.get("dpi", (300, 300)))
+    return chosen
 
 
 def tip_atom(base):
@@ -1287,68 +1311,193 @@ def set_camera(a):
         clip_front(1.0 if a.surface else FRONT_CLIP, "lig" + (" or ref" if has("ref") else ""))
 
 
+
+# ---------------------------------------------------------------- movie
+_WORKER = r"""
+import json, sys
+from pymol import cmd
+job = json.load(open(sys.argv[1]))
+cmd.load(job["pse"])
+for i, v in job["frames"]:
+    cmd.set_view(v)
+    cmd.png(job["pattern"] % i, width=job["w"], height=job["h"], ray=job["ray"])
+"""
+
+
+def make_movie(a, anchors, legend, avoid_xyz, stem):
+    """rock (default) or spin around the screen y axis; labels keep the offsets picked on frame 0"""
+    import json
+    import shutil
+    import subprocess
+    import tempfile
+    W, H = (int(x) for x in a.movie_size.lower().split("x"))
+    n = a.movie_frames or (48 if a.movie == "rock" else 72)
+    base = list(cmd.get_view())
+    views = []
+    for i in range(n):
+        ang = a.movie_angle * math.sin(2 * math.pi * i / n) if a.movie == "rock" else 360.0 * i / n
+        cmd.set_view(base)
+        if ang:
+            cmd.turn("y", ang)
+        if not a.no_clip:
+            if a.movie == "spin":
+                cmd.clip("atoms", 4.0, "lig or pocket")
+            clip_front(1.0 if a.surface else FRONT_CLIP, "lig" + (" or ref" if has("ref") else ""))
+        views.append(list(cmd.get_view()))
+    cmd.set_view(base)
+    tmp = tempfile.mkdtemp(prefix="movie_")
+    pse = os.path.join(tmp, "scene.pse")
+    cmd.save(pse)
+    pattern = os.path.join(tmp, "f%04d.png")
+    jobs = max(1, min(a.jobs, n))
+    procs = []
+    for j in range(jobs):
+        job = dict(pse=pse, pattern=pattern, w=W, h=H, ray=0 if a.no_ray else 1,
+                   frames=[(i, views[i]) for i in range(j, n, jobs)])
+        jf = os.path.join(tmp, f"job{j}.json")
+        json.dump(job, open(jf, "w"))
+        procs.append(subprocess.Popen([sys.executable, "-c", _WORKER, jf],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+    for p in procs:
+        _, err = p.communicate()
+        if p.returncode:
+            sys.exit("movie frame rendering failed:\n" + err.decode()[-1500:])
+    # overlays: labels follow their anchors with the offsets chosen on the first frame
+    fs_cap = max(11, int(a.label_size * 1.15 * W / 640))
+    top_res = int(fs_cap * 0.8) + int(fs_cap * 1.35) * len(a.caption) if a.caption else 0
+    bot_res = int(fs_cap * 0.8) + int(fs_cap * 1.15) * len(legend) if legend else 0
+    offsets = None
+    for i in range(n):
+        f = pattern % i
+        offsets = draw_labels(f, anchors, views[i], a.label_size, avoid_xyz, top_res, bot_res, prefer=offsets)
+        draw_text_blocks(f, a.caption, legend, a.label_size)
+    out = []
+    fmts = [x.strip() for x in a.movie_format.split(",")]
+    ff = shutil.which("ffmpeg")
+    if "mp4" in fmts:
+        if ff:
+            mp4 = stem + ".mp4"
+            subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(a.movie_fps), "-i", pattern,
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-movflags", "+faststart", mp4], check=True)
+            out.append(mp4)
+        else:
+            print("[movie] ffmpeg not found: skipping mp4")
+    if "gif" in fmts:
+        gif = stem + ".gif"
+        if ff:
+            pal = os.path.join(tmp, "pal.png")
+            subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(a.movie_fps), "-i", pattern,
+                            "-vf", f"scale={a.gif_width}:-1:flags=lanczos,palettegen=stats_mode=diff", pal], check=True)
+            subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(a.movie_fps), "-i", pattern,
+                            "-i", pal, "-lavfi",
+                            f"[0:v]scale={a.gif_width}:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=sierra2_4a",
+                            "-loop", "0", gif], check=True)
+        else:
+            from PIL import Image
+            frames = [Image.open(pattern % i).convert("RGB") for i in range(n)]
+            frames[0].save(gif, save_all=True, append_images=frames[1:], duration=int(1000 / a.movie_fps), loop=0)
+        out.append(gif)
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"[movie] {a.movie}, {n} frames {W}x{H} @ {a.movie_fps} fps -> {', '.join(out)}")
+    return out
+
+
 # ---------------------------------------------------------------- html
-HTML_TMPL = """<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>%(title)s</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js"></script>
-<style>body{margin:0;font-family:system-ui,sans-serif}#v{width:100vw;height:88vh;position:relative}
-table{border-collapse:collapse;margin:8px 12px;font-size:13px}td,th{padding:2px 10px;border-bottom:1px solid #ddd;text-align:left}</style>
-</head><body><div id="v"></div>
-<table><tr><th>type</th><th>residue</th><th>atoms</th><th>dist (Å)</th></tr>%(rows)s</table>
-<script>
-const prot = %(prot)s, lig = %(lig)s, ref = %(ref)s, contacts = %(contacts)s, pocket = %(pocket)s;
-const v = $3Dmol.createViewer("v", {backgroundColor: "%(bg)s"});
-const p = v.addModel(prot, "pdb");
-p.setStyle({}, {cartoon: {color: "#d9d9d9", opacity: 0.6}});
-p.setStyle({resi: pocket, not: {or: [{atom: ["N", "C", "O"]}, {elem: "H"}]}}, {cartoon: {color: "#d9d9d9", opacity: 0.6},
-  stick: {radius: 0.15, colorscheme: {prop: "elem", map: {C: "#b0b0b0", N: "#3050F8", O: "#E8212F", S: "#E6C229"}}}});
-const l = v.addModel(lig, "sdf");
-l.setStyle({not: {elem: "H"}}, {stick: {radius: 0.25, colorscheme: {prop: "elem", map: {C: "%(ligc)s", N: "#3050F8", O: "#E8212F", S: "#E6C229", F: "#2BB673", Cl: "#2BB673", H: "#ffffff"}}}});
-if (ref) { const r = v.addModel(ref, "sdf"); r.setStyle({not: {elem: "H"}}, {stick: {radius: 0.14, opacity: 0.8, colorscheme: {prop: "elem", map: {C: "%(refc)s", N: "#3050F8", O: "#E8212F"}}}}); }
-for (const c of contacts) {
-  v.addCylinder({start: c.p1, end: c.p2, radius: 0.06, dashed: true, fromCap: 1, toCap: 1,
-                 color: c.color});
-}
-const labelled = new Set();
-for (const c of contacts) {
-  const key = c.chain + c.resi; if (labelled.has(key)) continue; labelled.add(key);
-  v.addLabel(c.label, {position: c.lp, fontColor: "%(labc)s", backgroundColor: "%(bg)s", backgroundOpacity: 0.7, fontSize: 13});
-}
-v.zoomTo({model: 1}); v.zoom(0.8); v.render();
-</script></body></html>"""
-
-
-def write_html(a, contacts, path):
-    def atom_xyz(sel):
+def pose_payload(a, contacts, diff, cmp_rows, anchors, view, name=None, value=None):
+    """everything the interactive page needs for one pose, taken from the live PyMOL scene"""
+    def xyz(sel):
         return [round(float(x), 3) for x in cmd.get_coords(sel)[0]]
 
-    prot_txt = cmd.get_pdbstr("prot")
-    lig_txt = cmd.get_str("mol", "lig")
-    ref_txt = cmd.get_str("mol", "ref") if has("ref") else ""
-    pocket = set()
-    cmd.iterate("pocket and name CA", "pocket.add(int(resv))", space={"pocket": pocket})
-    js_contacts, rows = [], []
+    cs = []
     for c in contacts:
-        if not visible(c, a):
-            continue
         if "a1" in c:
-            p1, p2 = atom_xyz(c["a1"]), atom_xyz(c["a2"])
+            p1, p2 = xyz(c["a1"]), xyz(c["a2"])
         else:
-            p1, p2 = c["c1"], c["c2"]
-        lab = f'{THREE2ONE.get(c["resn"], c["resn"])}{c["resi"]}'
-        tip = tip_atom(f"pocket and chain '{c['chain']}' and resi {c['resi']}")
-        lp = atom_xyz(f"pocket and chain '{c['chain']}' and resi {c['resi']} and name {tip}")
-        js_contacts.append(dict(type=c["type"], color="#" + contact_color(c["type"])[2:], p1=dict(zip("xyz", p1)), p2=dict(zip("xyz", p2)),
-                                chain=c["chain"], resi=c["resi"], label=lab, lp=dict(zip("xyz", lp))))
-        rows.append(f'<tr><td>{c["type"]}</td><td>{c["resn"]}{c["resi"]} {c["chain"]}</td>'
-                    f'<td>{c["lig_atom"]} – {c["res_atom"]}</td><td>{c["dist"]}</td></tr>')
-    html = HTML_TMPL % dict(
-        title=os.path.basename(path), prot=json.dumps(prot_txt), lig=json.dumps(lig_txt),
-        ref=json.dumps(ref_txt) if ref_txt else "null", contacts=json.dumps(js_contacts),
-        pocket=json.dumps(sorted(pocket)), rows="".join(rows), bg="#" + STYLE["bg"][2:],
-        labc="#" + PALETTE["label"][2:], ligc="#" + a.lig_color[2:],
-        refc="#" + a.ref_color[2:])
-    open(path, "w").write(html)
+            p1, p2 = [round(x, 3) for x in c["c1"]], [round(x, 3) for x in c["c2"]]
+        d = dict(type=c["type"], kind=contact_kind(c).replace("pi-stack", "π-stack"),
+                 color="#" + contact_color(c["type"])[2:], p1=p1, p2=p2,
+                 res=f"{THREE2ONE.get(c['resn'], c['resn'])}{c['resi']}" + (f" {c['chain']}" if c["chain"] else ""),
+                 atoms=f"{c['lig_atom']}–{c['res_atom']}", dist=c["dist"])
+        if "cw" in c:
+            d["pw"] = [round(x, 3) for x in c["cw"]]
+        cs.append(d)
+    if cmp_rows:
+        for st, c in cmp_rows:
+            if st == "lost":
+                p1 = xyz(c["a1"]) if "a1" in c and cmd.count_atoms(c["a1"]) else [round(x, 3) for x in c.get("c1", [0, 0, 0])]
+                p2 = xyz(c["a2"]) if "a2" in c and cmd.count_atoms(c["a2"]) else [round(x, 3) for x in c.get("c2", [0, 0, 0])]
+                cs.append(dict(type="lost: " + c["type"], kind="lost vs parent", color="#9E9E9E", p1=p1, p2=p2,
+                               res=f"{THREE2ONE.get(c['resn'], c['resn'])}{c['resi']}", atoms="(parent)", dist=c["dist"]))
+    pocket = []
+    cmd.iterate("pocket and name CA", "pocket.append(dict(chain=chain, resi=resi))", space={"pocket": pocket})
+    backbone = []
+    for c in contacts:
+        if c["type"] in ("H-bond", "water bridge", "metal") and c["res_atom"] in ("N", "O", "OXT"):
+            backbone.append(dict(chain=c["chain"], resi=c["resi"]))
+    labels = [dict(text=t, pos=[round(float(x), 3) for x in p], color="#" + col.replace("0x", "")[-6:])
+              for t, p, _, col in anchors]
+    changed = []
+    if diff and diff["changed"]:
+        changed = [[round(float(x), 3) for x in r] for r in
+                   cmd.get_coords("lig and not hydro and index " + "+".join(map(str, diff["changed"]))) or []]
+    note = None
+    if diff:
+        g = sorted({f"{THREE2ONE.get(c['resn'], c['resn'])}{c['resi']}" for st, c in cmp_rows if st == "gained"})
+        l = sorted({f"{THREE2ONE.get(c['resn'], c['resn'])}{c['resi']}" for st, c in cmp_rows if st == "lost"})
+        bits = []
+        if diff["changed"]:
+            bits.append(f"+{diff['added_str']}")
+        if diff["removed"]:
+            bits.append(f"−{diff['removed_str']}")
+        note = "vs parent: " + (" ".join(bits) or "same compound")
+        if diff.get("near"):
+            note += f"; new atoms near {', '.join(diff['near'])}"
+        if g:
+            note += f"; gained {', '.join(g)}"
+        if l:
+            note += f"; lost {', '.join(l)}"
+    return dict(name=name or "pose", value=value, mol=cmd.get_str("mol", "lig"),
+                ref=cmd.get_str("mol", "ref") if has("ref") else None,
+                contacts=cs, pocket=pocket, backbone=backbone, labels=labels, changed=changed, diff_note=note)
+
+
+def page_common(a, sel_info, view):
+    import html_view
+    center, quat = html_view.quat_from_pymol_view(view)
+    dark = sum(hex_rgb(STYLE["bg"])) < 384
+    pal_dark = resolve_style("dark")[0]
+    v = np.asarray(view, float)
+    lz = (cmd.get_coords("lig") - v[12:15]) @ v[:9].reshape(3, 3)
+    slab_near = -(float(lz[:, 2].max()) + FRONT_CLIP)      # 3Dmol: negative = in front of the center
+    common = dict(
+        protein=cmd.get_pdbstr("prot"),
+        view=dict(center=center, quat=quat, slab_near=round(slab_near, 2), zoom=0.62),
+        style=dict(dark=dark, bg="#" + STYLE["bg"][2:], bg_light="#FFFFFF", bg_dark="#14171C",
+                   lig_c="#" + a.lig_color[2:], ref_c="#" + (PALETTE["parent_c"] if a.highlight_diff else a.ref_color)[2:],
+                   res="#" + PALETTE["res_c"][2:], res_dark="#" + pal_dark["res_c"][2:],
+                   cartoon="#" + PALETTE["cartoon"][2:], cartoon_dark="#" + pal_dark["cartoon"][2:],
+                   hl="#" + a.hl_color[2:], off_c="#" + PALETTE["off_c"][2:], clash="#" + PALETTE["clash"][2:],
+                   label="#" + PALETTE["label"][2:]),
+        ref_label="Parent" if a.highlight_diff else "Reference",
+        chain_colors={ch: ["#" + c[0][2:], "#" + c[1][2:]] for ch, c in chain_colors().items()} if a.color_by_chain else None,
+    )
+    if sel_info:
+        diff_rows = [r for r in sel_info["rows"] if (not r["same"] or r["clash"]) and r["off_resi"]]
+        common["off"] = dict(
+            name=a.offtarget_name, target=a.target_name, pdb=cmd.get_pdbstr("off"),
+            diff=[dict(chain=r["off_chain"], resi=r["off_resi"], clash=bool(r["clash"])) for r in diff_rows]
+                 + [dict(chain=ch, resi=ri, clash=True) for ch, ri in sel_info["clash_res"]
+                    if (ch, ri) not in {(r["off_chain"], r["off_resi"]) for r in diff_rows}],
+            rows=[dict(t=f"{r['one_t']}{r['resi']}", o=f"{r['one_o']}{r['off_resi']}" if r["off_resi"] else "gap",
+                       d=r["min_dist_lig"], clash=bool(r["clash"])) for r in sel_info["rows"] if not r["same"] or r["clash"]])
+    return common
+
+
+def write_html(path, common, poses, title):
+    import html_view
+    with open(path, "w") as f:
+        f.write(html_view.page(common, poses, title))
 
 
 # ---------------------------------------------------------------- main
@@ -1474,6 +1623,8 @@ def main(argv=None):
     bot_res = int(fs_cap * 0.8) + int(fs_cap * 1.15) * len(legend) if legend else 0
     draw_labels(a.out, anchors, view, a.label_size, avoid if avoid is not None else [], top_res, bot_res)
     draw_text_blocks(a.out, a.caption, legend, a.label_size)
+    if a.movie:
+        make_movie(a, anchors, legend, avoid if avoid is not None else [], stem)
     # put labels in the session too, for hand editing in PyMOL
     for txt, _, sel, _ in anchors:
         cmd.label(sel, json.dumps(txt))
@@ -1513,8 +1664,16 @@ def main(argv=None):
             for r in sel_info["rows"]:
                 w.writerow([r["chain"], r["resn"], r["resi"], r["off_chain"], r["off_resn"], r["off_resi"],
                             "yes" if r["same"] else "no", r["min_dist_lig"], r["clash"]])
-    if a.html:
-        write_html(a, contacts, stem + ".html")
+    if a.html or a.html_json:
+        title = (a.caption[0] if a.caption else os.path.basename(stem))
+        pose = pose_payload(a, [c for c in contacts], diff, cmp_rows, anchors, view, name=a.pose_name or title,
+                            value=a.pose_value)
+        common = page_common(a, sel_info, view)
+        if a.html:
+            write_html(stem + ".html", common, [pose], title)
+        if a.html_json:
+            with open(a.html_json, "w") as f:
+                json.dump(dict(common=common, pose=pose), f)
 
     n_res = cmd.count_atoms("pocket and name CA")
     counts = {}

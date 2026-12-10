@@ -55,6 +55,7 @@ def parse_args():
     p.add_argument("--render-args", default="", help='extra flags for render_pose.py, e.g. "--surface"')
     p.add_argument("--no-ray", action="store_true", help="fast draft")
     p.add_argument("--title", help="title line above the grid")
+    p.add_argument("--html", action="store_true", help="also write one interactive page with a pose switcher")
     return p.parse_args()
 
 
@@ -134,7 +135,7 @@ def shared_view(a, cell_files, view_path):
 
 
 # ---------------------------------------------------------------- rendering
-def render_cell(a, i, lig_file, cell_png, view_path, W, H):
+def render_cell(a, i, lig_file, cell_png, view_path, W, H, name=None, value=None):
     args = [sys.executable, RENDER, "--protein", a.protein, "--ligand", lig_file, "-o", cell_png,
             "--view", view_path, "--width", str(W), "--height", str(H), "--labels", a.labels,
             "--no-legend", "--style", a.style]
@@ -148,6 +149,10 @@ def render_cell(a, i, lig_file, cell_png, view_path, W, H):
             args += ["--highlight-diff"]
     if a.no_ray:
         args += ["--no-ray"]
+    if a.html:
+        args += ["--html-json", cell_png[:-4] + "_html.json", "--pose-name", str(name or f"pose-{i + 1}")]
+        if value not in (None, ""):
+            args += ["--pose-value", fmt_value(value)]
     args += shlex.split(a.render_args)
     r = subprocess.run(args, capture_output=True, text=True)
     if r.returncode != 0:
@@ -346,7 +351,8 @@ def main():
     print(f"rendering {len(files)} cells with {a.jobs} job(s)…", flush=True)
     results = {}
     with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
-        futs = [ex.submit(render_cell, a, i, f, f[:-4] + ".png", view_path, W, H) for i, f in enumerate(files)]
+        futs = [ex.submit(render_cell, a, i, f, f[:-4] + ".png", view_path, W, H, recs[i]["name"], recs[i]["value"])
+                for i, f in enumerate(files)]
         for fu in cf.as_completed(futs):
             i, ok, msg = fu.result()
             results[i] = ok
@@ -381,7 +387,23 @@ def main():
                 row += [" ".join(c["gained"]), " ".join(c["lost"])]
             row += [r["tags"].get(t, "") for t in a.extra_tags] + [c["png"] or ""]
             w.writerow(row)
-    print(f"wrote {a.out}  ({len(cells)} cells, {cols}x{rows}); summary {stem}_summary.csv; camera {view_path}")
+    msg = f"wrote {a.out}  ({len(cells)} cells, {cols}x{rows}); summary {stem}_summary.csv; camera {view_path}"
+    if a.html:
+        import json
+        import render_pose
+        common, poses = None, []
+        for f in files:
+            jf = f[:-4] + "_html.json"
+            if not os.path.exists(jf):
+                continue
+            d = json.load(open(jf))
+            common = common or d["common"]
+            poses.append(d["pose"])
+        if poses:
+            common["value_label"] = a.value_label or a.value_tag
+            render_pose.write_html(stem + ".html", common, poses, a.title or os.path.basename(stem))
+            msg += f"; page {stem}.html ({len(poses)} poses)"
+    print(msg)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,12 @@ bonds, π-stacking, cation–π, water bridges, metals, hydrophobics), otherwise
 Looks: `--style clean|paper|slide|dark|maestro|focus`, or `--style-file my.json` to override any colour or
 size on top of a preset (see `styles/example_lab.json`).
 
+`--movie rock|spin` adds a rotating GIF/MP4; `--html` adds a self-contained interactive 3Dmol.js page
+(toggles for clip/cartoon/pocket/surface/labels/interaction types, dark mode, Save PNG; `grid_poses.py --html`
+gives one page with a pose switcher).
+
+![rock](examples/jak1_rock.gif)
+
 Every run also writes a PyMOL session (`.pse`), the camera (`_view.txt`) and CSVs of the interactions.
 See `SKILL.md` for all flags and the workflow.
 
