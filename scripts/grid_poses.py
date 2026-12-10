@@ -119,8 +119,14 @@ def shared_view(a, cell_files, view_path):
     ligs = " or ".join(f"lig{i}" for i in range(len(cell_files))) + (" or refl" if a.ref else "")
     cmd.select("pk", f"prot and byres (prot within 4.5 of ({ligs}))")
     cmd.orient("refl" if a.ref else "lig0")
+    import render_pose as RP
+    try:
+        RP.smart_orient(f"({ligs})")
+    except Exception as e:
+        print(f"[view] smart view skipped ({e})")
     cmd.zoom(f"({ligs})", a.zoom_buffer, complete=1)
-    cmd.clip("atoms", 2.0, f"({ligs}) or pk")
+    cmd.clip("atoms", 4.0, f"({ligs}) or pk")
+    RP.clip_front(RP.FRONT_CLIP, f"({ligs})")
     v = cmd.get_view()
     with open(view_path, "w") as f:
         f.write(", ".join(f"{x:.6f}" for x in v) + "\n")

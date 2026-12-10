@@ -291,9 +291,11 @@ def compose(a, info, img3d, img2d, out):
     # footer: SMILES
     smi = info.get("smiles", "")
     f_f = F(18)
-    smi_line = wrap(d, "SMILES  " + smi, f_f, W - 2 * pad)[0]
-    if len(smi_line) < len("SMILES  " + smi):
-        smi_line = smi_line[:-1] + "…"
+    smi_line = "SMILES  " + smi
+    if d.textlength(smi_line, font=f_f) > W - 2 * pad:
+        while smi_line and d.textlength(smi_line + "…", font=f_f) > W - 2 * pad:
+            smi_line = smi_line[:-1]
+        smi_line += "…"
     d.text((pad, H - pad - int(10 * u)), smi_line, font=f_f, fill=sub)
     C.save(out, dpi=(300, 300))
     return C

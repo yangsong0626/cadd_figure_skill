@@ -159,9 +159,40 @@ def apply_style(name="clean", style_file=None):
     PALETTE.update(pal)
     STYLE.update(sty)
 
-# (cartoon, pocket carbons) per chain: blue-grey, sand, lilac, sage
-CHAIN_COLORS = [("0xB8C7DC", "0x7F93B0"), ("0xE3D3B5", "0xB39A6B"),
-                ("0xD5C6E0", "0x9C86B3"), ("0xC4D9C4", "0x7FA37F")]
+# (cartoon, pocket carbons) per chain: blue-grey, sand, lilac, rose, slate — no greens (ligand is teal)
+CHAIN_COLORS = [("0xB8C7DC", "0x6F86A8"), ("0xE6D3AE", "0xA88A52"),
+                ("0xD5C6E0", "0x8E76AA"), ("0xE7C6CB", "0xA86B75"), ("0xC9CCD3", "0x7C818C")]
+
+
+def chain_order():
+    """protein chains, the ones touching the ligand first, so they get the most distinct colours"""
+    near = cmd.get_chains("prot and (prot within 5 of lig)")
+    return near + [c for c in cmd.get_chains("prot") if c not in near]
+
+
+def chain_colors():
+    return {ch: CHAIN_COLORS[i % len(CHAIN_COLORS)] for i, ch in enumerate(chain_order())}
+
+
+def pdb_chain_names(path):
+    """chain -> molecule name from PDB COMPND records (empty for other formats)"""
+    out = {}
+    if not path or not path.lower().endswith((".pdb", ".ent")):
+        return out
+    mol = None
+    with open(path) as f:
+        for line in f:
+            if line.startswith("ATOM"):
+                break
+            if not line.startswith("COMPND"):
+                continue
+            t = line[10:].strip().rstrip(";")
+            if t.startswith("MOLECULE:"):
+                mol = t.split(":", 1)[1].strip()
+            elif t.startswith("CHAIN:") and mol:
+                for ch in t.split(":", 1)[1].replace(";", "").split(","):
+                    out[ch.strip()] = mol
+    return out
 
 AROMATIC_RINGS = {
     "PHE": [["CG", "CD1", "CD2", "CE1", "CE2", "CZ"]],
@@ -184,12 +215,16 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = p.add_argument_group("input")
     src.add_argument("--complex", help="single file with protein + ligand (pdb/cif)")
+    src.add_argument("--protein-sel", help='keep only this part of the protein, e.g. "chain A+B+C+D" '
+                                           "(one copy of an assembly)")
     src.add_argument("--ligand-sel", help='PyMOL selection for the ligand in --complex, e.g. "resn ERL and chain A". '
                                           "Default: largest non-polymer, non-solvent, non-ion residue")
     src.add_argument("--pv", help="Glide pose viewer / any Maestro file with receptor + poses (.mae/.maegz)")
     src.add_argument("--protein", help="protein file (pdb/cif/pdbqt/mae)")
     src.add_argument("--ligand", help="ligand file (sdf/mol2/pdb/pdbqt/mae/maegz); multi-pose files allowed")
     src.add_argument("--pose", type=int, default=1, help="1-based pose/state in a multi-pose ligand file")
+    src.add_argument("--no-ccd", action="store_true",
+                     help="with --complex: do not fetch bond orders/H for the ligand from the RCSB CCD")
     src.add_argument("--ref", help="reference ligand to overlay (same frame as protein)")
     src.add_argument("--ref-pose", type=int, default=1)
     src.add_argument("--highlight-diff", action="store_true",
@@ -197,6 +232,7 @@ def parse_args(argv=None):
     src.add_argument("--offtarget", help="off-target protein (pdb/cif) for a selectivity view; superposed on the pocket")
     src.add_argument("--target-name", default="target")
     src.add_argument("--offtarget-name", default="off-target")
+    src.add_argument("--offtarget-cartoon", action="store_true", help="also draw the off-target cartoon")
 
     look = p.add_argument_group("look")
     look.add_argument("-o", "--out", default="binding.png", help="output png")
@@ -226,6 +262,8 @@ def parse_args(argv=None):
     look.add_argument("--show-waters", action="store_true", help="show waters bridging ligand and protein")
     look.add_argument("--view", help="PyMOL view: 18 comma/space separated floats, or a *_view.txt file")
     look.add_argument("--turn", help='extra camera rotation after orient, e.g. "y:30,x:-15"')
+    look.add_argument("--no-smart-view", action="store_true",
+                      help="use PyMOL orient as is (default: search turns for the least occluded view)")
     look.add_argument("--zoom-buffer", type=float, default=5.0, help="Å of space around the ligand; raise to show more pocket")
     look.add_argument("--html", action="store_true", help="also write an interactive 3Dmol.js html")
     look.add_argument("--outline", action="store_true", help="black outlines (cartoon style, ~3x slower ray tracing)")
@@ -281,6 +319,8 @@ def load_inputs(a):
         if cmd.count_atoms(lig_sel) == 0:
             sys.exit(f"ligand selection matched no atoms: {lig_sel}")
         cmd.create("lig", lig_sel)
+        if not a.no_ccd:
+            fix_ligand_from_ccd()
         cmd.create("prot", f"cplx and polymer.protein")
         cmd.create("solv", f"cplx and (solvent or inorganic)")
         cmd.delete("cplx")
@@ -299,10 +339,71 @@ def load_inputs(a):
     else:
         sys.exit("give either --complex, or --protein and --ligand")
 
+    if a.protein_sel:
+        cmd.remove(f"prot and not ({a.protein_sel})")
+        cmd.remove(f"solv and not ({a.protein_sel})")
+        if not cmd.count_atoms("prot"):
+            sys.exit(f"--protein-sel {a.protein_sel!r} left no protein atoms")
     if a.ref:
         cmd.load(a.ref, "ref_all")
         cmd.create("ref", "ref_all", a.ref_pose, 1)
         cmd.delete("ref_all")
+
+
+CCD_URL = "https://files.rcsb.org/ligands/download/{}_ideal.sdf"
+
+
+def _ccd_template(resn):
+    """ideal SDF of a PDB chemical component, cached in ~/.cache/cadd_figure/ccd"""
+    import urllib.request
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "cadd_figure", "ccd")
+    os.makedirs(cache, exist_ok=True)
+    path = os.path.join(cache, f"{resn}.sdf")
+    if not os.path.exists(path):
+        with urllib.request.urlopen(CCD_URL.format(resn), timeout=20) as r:
+            data = r.read()
+        if not data.strip():
+            raise RuntimeError("empty CCD file")
+        with open(path, "wb") as f:
+            f.write(data)
+    return path
+
+
+def fix_ligand_from_ccd():
+    """PDB ligands have no bond orders or H: take them from the RCSB CCD ideal structure, keep the
+    crystal coordinates and atom names. Silently keeps the original ligand when anything fails."""
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+        from rdkit import RDLogger
+        RDLogger.DisableLog("rdApp.warning")
+        resns = set()
+        cmd.iterate("lig", "resns.add(resn)", space={"resns": resns})
+        if len(resns) != 1:
+            return
+        resn = resns.pop().strip()
+        meta = {}
+        cmd.iterate("lig", "meta.update(chain=chain, resi=resi, segi=segi)", space={"meta": meta})
+        tmpl = Chem.MolFromMolFile(_ccd_template(resn), removeHs=True)
+        cmd.remove("lig and hydro")
+        names = []
+        cmd.iterate("lig", "names.append(name)", space={"names": names})
+        pdb = Chem.MolFromPDBBlock(cmd.get_pdbstr("lig"), removeHs=True, proximityBonding=True)
+        if tmpl is None or pdb is None or tmpl.GetNumAtoms() != pdb.GetNumAtoms():
+            raise RuntimeError("template and crystal ligand differ in heavy atoms (partial density?)")
+        mol = AllChem.AssignBondOrdersFromTemplate(tmpl, pdb)
+        Chem.AssignStereochemistryFrom3D(mol)
+        molh = Chem.AddHs(mol, addCoords=True)
+        cmd.delete("lig")
+        cmd.read_molstr(Chem.MolToMolBlock(molh), "lig")
+        for i, n in enumerate(names, start=1):
+            cmd.alter(f"lig and index {i}", f"name={n!r}")
+        cmd.alter("lig", f"resn={resn!r}; chain={meta.get('chain', '')!r}; resi={meta.get('resi', '1')!r}; "
+                         f"segi={meta.get('segi', '')!r}; type='HETATM'")
+        cmd.alter("lig and hydro", "name='H'")
+        print(f"[ccd] {resn}: bond orders and hydrogens from the RCSB chemical component dictionary")
+    except Exception as e:
+        print(f"[ccd] kept the ligand as read from the file ({e})")
 
 
 def auto_ligand(obj):
@@ -744,7 +845,7 @@ def min_dist(s1, s2):
 
 
 def style_offtarget(a, sel_info):
-    if not a.no_cartoon:
+    if not a.no_cartoon and a.offtarget_cartoon:
         cmd.show("cartoon", "off")
         cmd.set("cartoon_color", PALETTE["off_cartoon"], "off")
         cmd.set("cartoon_transparency", 0.7, "off")
@@ -757,6 +858,7 @@ def style_offtarget(a, sel_info):
         cmd.show("sticks", f"pocket and chain '{r['chain']}' and resi {r['resi']} and not name N+C+O and not hydro")
     # identical pocket residues step back so the differences carry the picture
     keep = [f"(chain '{r['chain']}' and resi {r['resi']})" for r in sel_info["rows"] if not r["same"] or r["clash"]]
+    keep += [f"(chain '{c['chain']}' and resi {c['resi']})" for c in getattr(a, "_contacts", []) if visible(c, a)]
     fade = "pocket" + (" and not (" + " or ".join(keep) + ")" if keep else "")
     cmd.set("stick_transparency", 0.55, fade)
     cmd.color(STYLE["fade_c"], f"({fade}) and elem C")
@@ -856,6 +958,7 @@ def style(a, contacts):
     s("depth_cue", 1 if STYLE["fog"] else 0)
     s("fog_start", STYLE["fog_start"])
     s("orthoscopic", 1)
+    s("two_sided_lighting", 1)
     s("cartoon_transparency", STYLE["cartoon_transparency"])
     s("cartoon_fancy_helices", 1)
     s("stick_radius", STYLE["res_radius"])
@@ -877,8 +980,7 @@ def style(a, contacts):
         cmd.color(PALETTE["cartoon"], "prot")
         cmd.set("cartoon_color", PALETTE["cartoon"], "prot")
         if a.color_by_chain:
-            chains = cmd.get_chains("prot")
-            for ch, col in zip(chains, CHAIN_COLORS):
+            for ch, col in chain_colors().items():
                 cmd.set("cartoon_color", col[0], f"prot and chain '{ch}'")
     if a.surface:
         # with a surface, only the residues that make contacts get sticks
@@ -893,7 +995,7 @@ def style(a, contacts):
     if STYLE["res_hetero"]:
         cmd.color(STYLE["res_hetero"], "pocket and not elem C")
     if a.color_by_chain:
-        for ch, col in zip(cmd.get_chains("prot"), CHAIN_COLORS):
+        for ch, col in chain_colors().items():
             cmd.color(col[1], f"pocket and chain '{ch}' and elem C")
     if a.surface:
         cmd.create("pocket_surf", "prot and byres (prot within 8 of lig)")
@@ -967,7 +1069,8 @@ def label_anchors(a, contacts):
     else:
         keys = set()
         cmd.iterate("pocket and name CA", "keys.add((chain, resi))", space={"keys": keys})
-    multi_chain = len({k[0] for k in keys}) > 1
+    multi_chain = len({k[0] for k in keys}) > 1 and not a.color_by_chain   # colours say the chain
+    ccol = chain_colors() if a.color_by_chain else {}
     out = []
     for chain, resi in sorted(keys, key=lambda k: (k[0], int("".join(ch for ch in k[1] if ch.isdigit()) or 0))):
         base = f"pocket and chain '{chain}' and resi {resi}"
@@ -978,7 +1081,8 @@ def label_anchors(a, contacts):
         one = THREE2ONE.get(names[0], names[0])
         txt = f"{one}{resi}" + (f" ({chain})" if multi_chain and chain else "")
         sel = f"{base} and name {tip_atom(base)}"
-        out.append((txt, np.asarray(cmd.get_coords(sel)[0], float), sel, PALETTE["label"]))
+        col = ccol[chain][1] if chain in ccol else PALETTE["label"]
+        out.append((txt, np.asarray(cmd.get_coords(sel)[0], float), sel, col))
     return out
 
 
@@ -1013,7 +1117,7 @@ def project(points, view, width, height):
     return np.c_[(sx + 1) / 2 * width, (1 - sy) / 2 * height]
 
 
-def draw_labels(png, anchors, view, label_size, avoid_xyz):
+def draw_labels(png, anchors, view, label_size, avoid_xyz, reserve_top=0, reserve_bottom=0):
     from PIL import Image, ImageDraw, ImageFont
     img = Image.open(png).convert("RGBA")
     W, H = img.size
@@ -1042,7 +1146,7 @@ def draw_labels(png, anchors, view, label_size, avoid_xyz):
             for rad in (r, 1.8 * r, 2.6 * r, 3.6 * r):
                 cx, cy = ax + rad * math.cos(ang), ay + rad * math.sin(ang)
                 box = (cx - tw / 2 - 4, cy - th / 2 - 4, cx + tw / 2 + 4, cy + th / 2 + 4)
-                if box[0] < 0 or box[1] < 0 or box[2] > W or box[3] > H:
+                if box[0] < 0 or box[1] < reserve_top or box[2] > W or box[3] > H - reserve_bottom:
                     continue
                 inside = ((avoid[:, 0] > box[0]) & (avoid[:, 0] < box[2]) &
                           (avoid[:, 1] > box[1]) & (avoid[:, 1] < box[3])).sum()
@@ -1080,6 +1184,85 @@ def util_cbc(sel, carbon):
     cmd.color("white", f"({sel}) and elem H")
 
 
+FRONT_CLIP = 3.0   # Å kept in front of the nearest ligand atom
+
+
+def clip_front(margin=FRONT_CLIP, sel="lig"):
+    """move the near clipping plane to `margin` Å in front of the closest atom of sel"""
+    v = list(cmd.get_view())
+    rot = np.asarray(v[:9]).reshape(3, 3)
+    cam = (cmd.get_coords(sel) - np.asarray(v[12:15])) @ rot + np.asarray(v[9:12])
+    nearest = -cam[:, 2].max()
+    v[15] = max(0.1, nearest - margin)
+    cmd.set_view(v)
+
+
+def smart_orient(lig_sel, contacts_sel=None, verbose=True):
+    """Starting from orient(), try camera turns (y: full circle, x: ±60°) and keep the one where the
+    ligand is least hidden behind protein, is seen broadside, and the contact residues stay visible."""
+    base = list(cmd.get_view())
+    lig = cmd.get_coords(f"({lig_sel}) and not hydro")
+    if lig is None or len(lig) < 3:
+        return
+    # what can sit in front of the ligand: pocket side chains (opaque sticks) and the cartoon (transparent)
+    sticks = cmd.get_coords(f"prot and not hydro and not name N+C+O and (byres (prot within 5 of ({lig_sel})))")
+    trace = cmd.get_coords(f"prot and name CA and (prot within 14 of ({lig_sel}))")
+    partners = cmd.get_coords(contacts_sel) if contacts_sel and cmd.count_atoms(contacts_sel) else None
+    origin = np.asarray(base[12:15])
+    first = lig_sel.split(" or ")[0].strip("() ")
+    try:
+        normals = np.array([n for _, n, _ in ligand_rings(first)])
+    except Exception:
+        normals = np.zeros((0, 3))
+    best, best_score, results = None, None, []
+    for ax_x in (-60, -30, 0, 30, 60):
+        for ax_y in range(0, 360, 30):
+            cmd.set_view(base)
+            if ax_y:
+                cmd.turn("y", ax_y)
+            if ax_x:
+                cmd.turn("x", ax_x)
+            v = cmd.get_view()
+            rot = np.asarray(v[:9]).reshape(3, 3)
+            L = (lig - origin) @ rot
+
+            zcut = L[:, 2].max() + FRONT_CLIP     # everything nearer than this is clipped away
+
+            def hidden(points, occ, radius, weight):
+                if occ is None or not len(occ):
+                    return np.zeros(len(points))
+                O = (occ - origin) @ rot
+                O = O[O[:, 2] <= zcut]
+                if not len(O):
+                    return np.zeros(len(points))
+                dxy = np.linalg.norm(points[:, None, :2] - O[None, :, :2], axis=2)
+                in_front = O[None, :, 2] > points[:, None, 2] + 0.5
+                return np.minimum(1.0, weight * ((dxy < radius) & in_front).sum(axis=1))
+
+            occ = np.maximum(hidden(L, sticks, 1.0, 1.0), hidden(L, trace, 2.2, 0.35))
+            score = occ.mean() * 10
+            cov = np.cov(L[:, :2].T)
+            spread = math.sqrt(max(np.linalg.det(cov), 1e-6))
+            full = math.sqrt(max(np.linalg.det(np.cov(lig.T)), 1e-6)) ** (2 / 3)
+            score -= 2.0 * spread / full
+            if len(normals):
+                nz = np.abs((normals @ rot)[:, 2])           # 1 = ring faces the camera, 0 = edge-on
+                score += 6.0 * float(np.mean(1 - nz))
+            if partners is not None:
+                P = (partners - origin) @ rot
+                ligs_front = hidden(P, lig, 1.2, 1.0)        # contact partner hidden behind the ligand
+                score += 2.0 * ligs_front.mean()
+            score += 0.004 * (abs(ax_x) + min(ax_y, 360 - ax_y))   # mild preference for the plain orient
+            results.append((score, ax_x, ax_y, occ.mean()))
+            if best_score is None or score < best_score:
+                best, best_score = v, score
+    cmd.set_view(best)
+    if verbose:
+        s0 = [r for r in results if r[1] == 0 and r[2] == 0][0]
+        sb = min(results)
+        print(f"[view] picked turn x:{sb[1]} y:{sb[2]} — ligand hidden {sb[3]:.0%} (plain orient: {s0[3]:.0%})")
+
+
 def set_camera(a):
     if a.view:
         txt = open(a.view).read() if os.path.exists(a.view) else a.view
@@ -1093,19 +1276,15 @@ def set_camera(a):
         for part in a.turn.split(","):
             ax, deg = part.split(":")
             cmd.turn(ax.strip(), float(deg))
+    elif not a.no_smart_view:
+        smart_orient("lig" + (" or ref" if has("ref") else ""), contacts_sel=getattr(a, "_contact_sel", None))
     cmd.zoom("lig", a.zoom_buffer, complete=1)
     if not a.no_clip:
-        # slab just around ligand + pocket so cartoon in front does not hide the ligand
-        cmd.clip("atoms", 2.0, "lig or pocket" + (" or ref" if has("ref") else "")
+        # slab around ligand + pocket so cartoon in front does not hide the ligand
+        cmd.clip("atoms", 4.0, "lig or pocket" + (" or ref" if has("ref") else "")
                  + (" or (off within 6 of lig)" if has("off") else ""))
-        if a.surface:
-            # cut-away view: drop everything in front of the ligand so the surface cannot cover it
-            v = list(cmd.get_view())
-            rot = np.asarray(v[:9]).reshape(3, 3)
-            cam = (cmd.get_coords("lig") - np.asarray(v[12:15])) @ rot + np.asarray(v[9:12])
-            nearest = -cam[:, 2].max()          # distance from camera to the closest ligand atom
-            v[15] = max(0.1, nearest - 1.0)
-            cmd.set_view(v)
+        # cut-away: drop what is in front of the ligand (closer for a surface, which would cover it)
+        clip_front(1.0 if a.surface else FRONT_CLIP, "lig" + (" or ref" if has("ref") else ""))
 
 
 # ---------------------------------------------------------------- html
@@ -1241,6 +1420,16 @@ def main(argv=None):
             if sel_info["clash_res"]:
                 legend.append((f"{a.offtarget_name} atoms < 2.2 Å from ligand", PALETTE["clash"]))
 
+    a._contacts = contacts
+    keys = {(c["chain"], c["resi"]) for c in contacts if visible(c, a)}
+    a._contact_sel = (" or ".join(f"(pocket and chain '{ch}' and resi {r} and not hydro and not name N+C+O+CA)"
+                                  for ch, r in keys)) or None
+    if a.color_by_chain and not a.no_legend:
+        names = pdb_chain_names(a.complex or a.protein)
+        for ch, col in chain_colors().items():
+            if cmd.count_atoms(f"pocket and chain '{ch}'"):
+                nm = names.get(ch, "")
+                legend.append((f"chain {ch}" + (f" — {nm.title() if nm.isupper() else nm}" if nm else ""), col[1]))
     style(a, contacts)
     if diff:
         style_diff(a, diff, cmp_rows)
@@ -1280,7 +1469,10 @@ def main(argv=None):
     cmd.png(a.out, width=a.width, height=a.height, dpi=a.dpi, ray=0 if a.no_ray else 1)
     view = cmd.get_view()
     avoid = bond_samples("lig and not hydro")
-    draw_labels(a.out, anchors, view, a.label_size, avoid if avoid is not None else [])
+    fs_cap = max(11, int(a.label_size * 1.15 * a.width / 640))
+    top_res = int(fs_cap * 0.8) + int(fs_cap * 1.35) * len(a.caption) if a.caption else 0
+    bot_res = int(fs_cap * 0.8) + int(fs_cap * 1.15) * len(legend) if legend else 0
+    draw_labels(a.out, anchors, view, a.label_size, avoid if avoid is not None else [], top_res, bot_res)
     draw_text_blocks(a.out, a.caption, legend, a.label_size)
     # put labels in the session too, for hand editing in PyMOL
     for txt, _, sel, _ in anchors:

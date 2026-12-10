@@ -33,8 +33,15 @@ interaction set (without them the built-in H-bond + π detection is used). If yo
 imports both, import RDKit **before** PLIP — the other order segfaults (clashing native libraries). With Schrödinger/conda PyMOL instead of the wheel:
 `pymol -cq render_pose.py -- --complex x.pdb -o fig.png`.
 
-Getting structures: the cloud workspace usually cannot reach RCSB. Ask the person to attach files, or work on
-their computer if it is connected. Prefer SDF/MOL2 for ligands — bond orders matter for ring detection,
+Getting structures: `curl -O https://files.rcsb.org/download/<ID>.pdb` when RCSB is reachable (it is when
+the person has allowed files.rcsb.org); otherwise ask for the files.
+
+**Crystal ligands from PDB files** have no bond orders or hydrogens. With `--complex`, the ligand's ideal
+structure is fetched from the RCSB Chemical Component Dictionary (cached in `~/.cache/cadd_figure/ccd`) and
+used as a template — crystal coordinates and atom names stay. This matters: without it PLIP can miss donors
+(e.g. the pyrrole NH → Glu957 hinge H-bond of tofacitinib in 3EYG). It prints `[ccd] ...`; when the
+template does not match (partial density, a non-CCD name like LIG) the ligand is kept as read. `--no-ccd`
+turns it off. Prefer SDF/MOL2 for ligands — bond orders matter for ring detection,
 H-bond typing and the MCS in diff mode. All ligands, parents and off-targets must be in (or superposable to)
 the same protein frame; docking output and co-crystal files already are.
 
@@ -47,10 +54,18 @@ render_pose.py --protein rec.pdb --ligand poses.sdf --pose 3 -o fig.png
 render_pose.py ... --ref xtal_lig.sdf                              # plain overlay (e.g. crystal vs docked)
 ```
 
+Camera: by default the script starts from PyMOL `orient`, tries 60 turns (y full circle × x ±60°) and keeps
+the view where the ligand is least hidden by side chains/cartoon, its rings face the camera, and contact
+residues are not behind the ligand; it prints `[view] picked turn ... ligand hidden x% (plain orient: y%)`.
+The near clipping plane is then put 3 Å in front of the ligand (1 Å with `--surface`), so N-lobe/loops in
+front of a kinase hinge binder are cut away. `--turn` or `--view` override this; `--no-smart-view` keeps
+plain orient. `--protein-sel "chain A+B+C+D"` keeps one copy of an assembly.
+
 Look/camera flags:
 - `--labels contacts|all|none` (default contacts = residues with a drawn interaction)
 - `--surface` cut-away pocket surface (everything in front of the ligand clipped, only contact residues as sticks)
-- `--color-by-chain` soft colour per chain — ternary complexes (E3 vs target), dimer interfaces
+- `--color-by-chain` soft colour per chain (chains touching the ligand get the most distinct colours; labels take
+  the chain colour; legend names each chain from the PDB COMPND records) — ternary complexes, dimer interfaces
 - `--show-waters` waters bridging ligand and protein
 - `--caption "cmpd 12   IC50 3 nM"` top-left caption, repeatable for more lines
 - `--style clean|paper|slide|dark|maestro|focus`, `--style-file my.json` (see Styles below)
@@ -109,6 +124,7 @@ render_pose.py --protein target.pdb --ligand lig.sdf --offtarget offtarget.pdb \
   clash distance. The off-target is a rigid superposition — a clash means "this conformation would bump",
   not "cannot bind"; say that when reporting.
 - Use an off-target structure in a comparable state (same DFG/αC state for kinases, holo if possible).
+- Contact residues are never faded; the off-target cartoon is hidden unless `--offtarget-cartoon`.
 
 ## Maestro / Glide input
 
@@ -177,6 +193,12 @@ win over the style. In `grid_poses.py` the style also sets the sheet background 
 
 When someone asks for "a different look", "make it darker", "for a poster/paper/slides", pick the preset;
 when they describe their own colours, write a style file so later figures match.
+
+## Validated on real structures
+
+1M17 (EGFR–erlotinib: Met769 hinge H-bond), 3EYG vs 3FUP (JAK1/JAK2–tofacitinib: Glu957/Leu959 hinge,
+4/23 pocket residues differ incl. Phe958/Tyr931), 5T35 (VHL–MZ1–BRD4-BD2: Asn433 and Tyr390 water bridge on
+BRD4, Ser111/His115 and Tyr98 on VHL), plus Glide-style `.maegz` round trips.
 
 ## Workflow
 

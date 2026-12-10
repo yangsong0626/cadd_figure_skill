@@ -29,7 +29,17 @@ pip install pymol-open-source-whl rdkit numpy pillow matplotlib plip openbabel-w
 PLIP/OpenBabel are optional (full interaction set). RDKit is needed for diffs, Maestro files and cards. Schrödinger/conda PyMOL also works:
 `pymol -cq scripts/render_pose.py -- --complex x.pdb -o fig.png`.
 
-## Examples
+## Examples on real structures (RCSB PDB)
+
+| | |
+|---|---|
+| ![EGFR erlotinib](examples/real_egfr_erlotinib_1M17.png) EGFR–erlotinib (1M17): Met769 hinge H-bond | ![JAK1 vs JAK2](examples/real_jak1_vs_jak2_tofacitinib.png) tofacitinib, JAK1 (3EYG) vs JAK2 (3FUP) |
+| ![MZ1 ternary](examples/real_ternary_MZ1_5T35.png) VHL–MZ1–BRD4-BD2 ternary complex (5T35) | ![design card](examples/real_design_card_erlotinib.png) design card |
+
+Crystal ligands get bond orders and hydrogens from the RCSB Chemical Component Dictionary, and the camera
+searches for the least occluded view with the rings facing you (front of the protein clipped away).
+
+## Examples on synthetic test data
 
 Rendered from ProLIF's bundled docking test system; the analogs, scores, IC50s and the mutated
 "off-target" are synthetic test data.
